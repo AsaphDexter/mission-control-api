@@ -18,3 +18,17 @@ export class InvalidResourceInputError extends Error {
     this.name = "InvalidResourceInputError";
   }
 }
+
+export class ResourceRevisionNotFoundError extends Error {
+  constructor() {
+    super("The requested resource revision was not found.");
+    this.name = "ResourceRevisionNotFoundError";
+  }
+}
+
+export class ResourceRevisionConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ResourceRevisionConflictError";
+  }
+}

@@ -27,6 +27,11 @@ const findActiveCategory = vi.fn();
 const createResourceRecord = vi.fn();
 const createRevisionRecord = vi.fn();
 const createAuditRecord = vi.fn();
+const findResourceForUpdate = vi.fn();
+const findRevisionForUpdate = vi.fn();
+const updateRevisionRecords = vi.fn();
+const findUpdatedRevision = vi.fn();
+const aggregateRevisionNumbers = vi.fn();
 const runTransaction = vi.fn();
 
 const disconnect = vi.fn();
@@ -37,9 +42,14 @@ const transactionClient = {
   },
   resource: {
     create: createResourceRecord,
+    findUnique: findResourceForUpdate,
   },
   resourceRevision: {
     create: createRevisionRecord,
+    findFirst: findRevisionForUpdate,
+    updateMany: updateRevisionRecords,
+    findUnique: findUpdatedRevision,
+    aggregate: aggregateRevisionNumbers,
   },
   auditLog: {
     create: createAuditRecord,
@@ -182,6 +192,22 @@ describe("Resource HTTP routes", () => {
     createRevisionRecord.mockReset().mockResolvedValue(REVISION);
     createAuditRecord.mockReset().mockResolvedValue({
       id: "audit-001",
+    });
+
+    findResourceForUpdate.mockReset().mockResolvedValue(RESOURCE);
+
+    findRevisionForUpdate.mockReset().mockResolvedValue(REVISION);
+
+    updateRevisionRecords.mockReset().mockResolvedValue({
+      count: 1,
+    });
+
+    findUpdatedRevision.mockReset().mockResolvedValue(REVISION);
+
+    aggregateRevisionNumbers.mockReset().mockResolvedValue({
+      _max: {
+        revision_number: 2,
+      },
     });
 
     runTransaction
@@ -828,5 +854,383 @@ describe("Resource HTTP routes", () => {
 
     expectError(response, 400, "VALIDATION_ERROR");
     expect(findResourceById).not.toHaveBeenCalled();
+  });
+
+  it("allows an authorised contributor to edit their draft revision", async () => {
+    grantPermissions("resources.update.own");
+
+    const updatedRevision = {
+      ...REVISION,
+      title: "Advanced API Testing",
+    };
+
+    findUpdatedRevision.mockResolvedValue(updatedRevision);
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/resources/${RESOURCE_ID}/revisions/${REVISION_ID}`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+      payload: {
+        title: "Advanced API Testing",
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+
+    expect(response.json()).toMatchObject({
+      data: {
+        revision: {
+          id: REVISION_ID,
+          resourceId: RESOURCE_ID,
+          revisionNumber: 1,
+          title: "Advanced API Testing",
+          status: "DRAFT",
+        },
+      },
+      meta: {
+        requestId: expect.any(String),
+      },
+    });
+
+    expect(updateRevisionRecords).toHaveBeenCalledOnce();
+    expect(createAuditRecord).toHaveBeenCalledOnce();
+  });
+
+  it("allows an authorised contributor to create a revision from published content", async () => {
+    grantPermissions("resources.update.own");
+
+    const newRevision = {
+      ...REVISION,
+      id: "de1c9c0a-3d24-4a77-a1b3-123456789abc",
+      revision_number: 3,
+      status: "DRAFT",
+    };
+
+    findRevisionForUpdate.mockResolvedValueOnce(null).mockResolvedValueOnce(PUBLISHED_REVISION);
+
+    aggregateRevisionNumbers.mockResolvedValue({
+      _max: {
+        revision_number: 2,
+      },
+    });
+
+    createRevisionRecord.mockResolvedValue(newRevision);
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/v1/resources/${RESOURCE_ID}/revisions`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expect(response.statusCode).toBe(201);
+
+    expect(response.json()).toMatchObject({
+      data: {
+        revision: {
+          id: newRevision.id,
+          resourceId: RESOURCE_ID,
+          revisionNumber: 3,
+          title: REVISION.title,
+          status: "DRAFT",
+        },
+      },
+      meta: {
+        requestId: expect.any(String),
+      },
+    });
+
+    expect(createRevisionRecord).toHaveBeenCalledOnce();
+    expect(createAuditRecord).toHaveBeenCalledOnce();
+  });
+
+  it("rejects unauthenticated revision editing", async () => {
+    const response = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/resources/${RESOURCE_ID}/revisions/${REVISION_ID}`,
+      payload: {
+        title: "Unauthorised edit",
+      },
+    });
+
+    expect(response.statusCode).toBe(401);
+    expect(runTransaction).not.toHaveBeenCalled();
+  });
+
+  it("rejects revision creation without resources.update.own permission", async () => {
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/v1/resources/${RESOURCE_ID}/revisions`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expectError(response, 403, "FORBIDDEN");
+    expect(runTransaction).not.toHaveBeenCalled();
+  });
+
+  it("hides another user's resource when they attempt to edit its revision", async () => {
+    grantPermissions("resources.update.own");
+
+    findResourceForUpdate.mockResolvedValue({
+      ...RESOURCE,
+      created_by: "be1c9c0a-3d24-4a77-a1b3-123456789abc",
+    });
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/resources/${RESOURCE_ID}/revisions/${REVISION_ID}`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+      payload: {
+        title: "Unauthorised revision edit",
+      },
+    });
+
+    expectError(response, 404, "RESOURCE_REVISION_NOT_FOUND");
+    expect(updateRevisionRecords).not.toHaveBeenCalled();
+    expect(createAuditRecord).not.toHaveBeenCalled();
+  });
+
+  it("returns HTTP 409 when editing a revision pending review", async () => {
+    grantPermissions("resources.update.own");
+
+    findRevisionForUpdate.mockResolvedValue({
+      ...REVISION,
+      status: "PENDING_REVIEW",
+    });
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/resources/${RESOURCE_ID}/revisions/${REVISION_ID}`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+      payload: {
+        title: "Attempted edit",
+      },
+    });
+
+    expectError(response, 409, "RESOURCE_REVISION_CONFLICT");
+    expect(updateRevisionRecords).not.toHaveBeenCalled();
+  });
+
+  it("returns HTTP 409 when creating a revision while an approved working revision exists", async () => {
+    grantPermissions("resources.update.own");
+
+    findRevisionForUpdate.mockResolvedValue({
+      ...REVISION,
+      status: "APPROVED",
+    });
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/v1/resources/${RESOURCE_ID}/revisions`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expectError(response, 409, "RESOURCE_REVISION_CONFLICT");
+    expect(createRevisionRecord).not.toHaveBeenCalled();
+  });
+
+  it("rejects revision editing with an empty request body", async () => {
+    grantPermissions("resources.update.own");
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/resources/${RESOURCE_ID}/revisions/${REVISION_ID}`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+      payload: {},
+    });
+
+    expectError(response, 400, "VALIDATION_ERROR");
+    expect(runTransaction).not.toHaveBeenCalled();
+  });
+
+  it("rejects revision editing with a malformed resource UUID", async () => {
+    grantPermissions("resources.update.own");
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/resources/not-a-uuid/revisions/${REVISION_ID}`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+      payload: {
+        title: "Updated title",
+      },
+    });
+
+    expectError(response, 400, "VALIDATION_ERROR");
+    expect(runTransaction).not.toHaveBeenCalled();
+  });
+
+  it("rejects revision editing with a malformed revision UUID", async () => {
+    grantPermissions("resources.update.own");
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/resources/${RESOURCE_ID}/revisions/not-a-uuid`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+      payload: {
+        title: "Updated title",
+      },
+    });
+
+    expectError(response, 400, "VALIDATION_ERROR");
+    expect(runTransaction).not.toHaveBeenCalled();
+  });
+
+  it("returns HTTP 404 when the revision to edit does not exist", async () => {
+    grantPermissions("resources.update.own");
+    findRevisionForUpdate.mockResolvedValue(null);
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/resources/${RESOURCE_ID}/revisions/${REVISION_ID}`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+      payload: {
+        title: "Updated title",
+      },
+    });
+
+    expectError(response, 404, "RESOURCE_REVISION_NOT_FOUND");
+    expect(updateRevisionRecords).not.toHaveBeenCalled();
+    expect(createAuditRecord).not.toHaveBeenCalled();
+  });
+
+  it("returns HTTP 409 when creating a revision for an archived resource", async () => {
+    grantPermissions("resources.update.own");
+
+    findResourceForUpdate.mockResolvedValue({
+      ...RESOURCE,
+      archived_at: CREATED_AT,
+    });
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/v1/resources/${RESOURCE_ID}/revisions`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expectError(response, 409, "RESOURCE_REVISION_CONFLICT");
+    expect(createRevisionRecord).not.toHaveBeenCalled();
+  });
+
+  it("returns HTTP 409 when no published source revision exists", async () => {
+    grantPermissions("resources.update.own");
+
+    findRevisionForUpdate.mockResolvedValue(null);
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/v1/resources/${RESOURCE_ID}/revisions`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expectError(response, 409, "RESOURCE_REVISION_CONFLICT");
+    expect(aggregateRevisionNumbers).not.toHaveBeenCalled();
+    expect(createRevisionRecord).not.toHaveBeenCalled();
+  });
+
+  it("returns HTTP 500 when revision-edit audit logging fails", async () => {
+    grantPermissions("resources.update.own");
+
+    createAuditRecord.mockRejectedValue(new Error("Revision audit insert failed"));
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/resources/${RESOURCE_ID}/revisions/${REVISION_ID}`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+      payload: {
+        title: "Updated title",
+      },
+    });
+
+    expectError(response, 500, "INTERNAL_SERVER_ERROR");
+    expect(updateRevisionRecords).toHaveBeenCalledOnce();
+    expect(createAuditRecord).toHaveBeenCalledOnce();
+  });
+
+  it("returns HTTP 500 when new-revision audit logging fails", async () => {
+    grantPermissions("resources.update.own");
+
+    const newRevision = {
+      ...REVISION,
+      id: "de1c9c0a-3d24-4a77-a1b3-123456789abc",
+      revision_number: 3,
+      status: "DRAFT",
+    };
+
+    findRevisionForUpdate.mockResolvedValueOnce(null).mockResolvedValueOnce(PUBLISHED_REVISION);
+
+    aggregateRevisionNumbers.mockResolvedValue({
+      _max: {
+        revision_number: 2,
+      },
+    });
+
+    createRevisionRecord.mockResolvedValue(newRevision);
+
+    createAuditRecord.mockRejectedValue(new Error("Revision creation audit failed"));
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/v1/resources/${RESOURCE_ID}/revisions`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expectError(response, 500, "INTERNAL_SERVER_ERROR");
+    expect(createRevisionRecord).toHaveBeenCalledOnce();
+    expect(createAuditRecord).toHaveBeenCalledOnce();
   });
 });

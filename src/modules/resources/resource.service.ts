@@ -3,6 +3,8 @@ import {
   InvalidResourceInputError,
   ResourceCategoryUnavailableError,
   ResourceNotFoundError,
+  ResourceRevisionConflictError,
+  ResourceRevisionNotFoundError,
 } from "./resource.errors.js";
 
 export interface CreateResourceInput {
@@ -10,6 +12,14 @@ export interface CreateResourceInput {
   title: string;
   summary: string;
   bodyMarkdown: string;
+  externalUrl?: string | null;
+}
+
+export interface UpdateResourceRevisionInput {
+  categoryId?: string;
+  title?: string;
+  summary?: string;
+  bodyMarkdown?: string;
   externalUrl?: string | null;
 }
 
@@ -75,6 +85,10 @@ function normaliseExternalUrl(externalUrl: string | null | undefined): string | 
   }
 
   return normalised;
+}
+
+function isUniqueConstraintViolation(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "code" in error && error.code === "P2002";
 }
 
 export async function createResource(
@@ -155,6 +169,336 @@ export async function createResource(
       resource,
       revision,
     };
+  });
+}
+
+export async function updateResourceRevision(
+  resourceId: string,
+  revisionId: string,
+  input: UpdateResourceRevisionInput,
+  context: CreateResourceContext,
+  dependencies: ResourceServiceDependencies,
+) {
+  const hasChanges = Object.values(input).some((value) => value !== undefined);
+
+  if (!hasChanges) {
+    throw new InvalidResourceInputError("At least one resource revision field must be provided.");
+  }
+
+  const title =
+    input.title === undefined
+      ? undefined
+      : normaliseRequiredText(input.title, "Resource title", 200);
+
+  const summary =
+    input.summary === undefined
+      ? undefined
+      : normaliseRequiredText(input.summary, "Resource summary", 500);
+
+  const bodyMarkdown =
+    input.bodyMarkdown === undefined ? undefined : normaliseMarkdownBody(input.bodyMarkdown);
+
+  const externalUrl =
+    input.externalUrl === undefined ? undefined : normaliseExternalUrl(input.externalUrl);
+
+  return dependencies.prisma.$transaction(async (transaction) => {
+    const resource = await transaction.resource.findUnique({
+      where: {
+        id: resourceId,
+      },
+      select: {
+        id: true,
+        created_by: true,
+        archived_at: true,
+      },
+    });
+
+    if (!resource || resource.created_by !== context.userId) {
+      throw new ResourceRevisionNotFoundError();
+    }
+
+    if (resource.archived_at !== null) {
+      throw new ResourceRevisionConflictError("An archived resource cannot be edited.");
+    }
+
+    const revision = await transaction.resourceRevision.findFirst({
+      where: {
+        id: revisionId,
+        resource_id: resourceId,
+      },
+      select: {
+        id: true,
+        resource_id: true,
+        revision_number: true,
+        category_id: true,
+        title: true,
+        summary: true,
+        body_markdown: true,
+        external_url: true,
+        status: true,
+      },
+    });
+
+    if (!revision) {
+      throw new ResourceRevisionNotFoundError();
+    }
+
+    if (!["DRAFT", "CHANGES_REQUESTED"].includes(revision.status)) {
+      throw new ResourceRevisionConflictError(
+        "Only draft or changes-requested revisions can be edited.",
+      );
+    }
+
+    let categoryId: string | undefined;
+
+    if (input.categoryId !== undefined) {
+      const category = await transaction.resourceCategory.findFirst({
+        where: {
+          id: input.categoryId,
+          is_active: true,
+        },
+        select: {
+          id: true,
+        },
+      });
+
+      if (!category) {
+        throw new ResourceCategoryUnavailableError();
+      }
+
+      categoryId = category.id;
+    }
+
+    const newStatus = revision.status === "CHANGES_REQUESTED" ? "DRAFT" : revision.status;
+
+    const data = {
+      ...(categoryId !== undefined ? { category_id: categoryId } : {}),
+      ...(title !== undefined ? { title } : {}),
+      ...(summary !== undefined ? { summary } : {}),
+      ...(bodyMarkdown !== undefined ? { body_markdown: bodyMarkdown } : {}),
+      ...(externalUrl !== undefined ? { external_url: externalUrl } : {}),
+      ...(newStatus !== revision.status
+        ? {
+            status: "DRAFT" as const,
+            submitted_at: null,
+          }
+        : {}),
+    };
+
+    // Conditional update prevents overwriting a revision that changed
+    // status or content after it was read.
+    const updateResult = await transaction.resourceRevision.updateMany({
+      where: {
+        id: revision.id,
+        resource_id: resourceId,
+        revision_number: revision.revision_number,
+        category_id: revision.category_id,
+        title: revision.title,
+        summary: revision.summary,
+        body_markdown: revision.body_markdown,
+        external_url: revision.external_url,
+        status: revision.status,
+      },
+      data,
+    });
+
+    if (updateResult.count !== 1) {
+      throw new ResourceRevisionConflictError(
+        "The revision changed while the update was being processed. Reload it and try again.",
+      );
+    }
+
+    const updatedRevision = await transaction.resourceRevision.findUnique({
+      where: {
+        id: revision.id,
+      },
+      include: {
+        category: {
+          select: {
+            id: true,
+            name: true,
+            slug: true,
+          },
+        },
+      },
+    });
+
+    if (!updatedRevision) {
+      throw new ResourceRevisionNotFoundError();
+    }
+
+    await transaction.auditLog.create({
+      data: {
+        actor_user_id: context.userId,
+        actor_role_snapshot: context.actorRoleSnapshot,
+        action: "RESOURCE_REVISION_UPDATED",
+        entity_type: "RESOURCE_REVISION",
+        entity_id: revision.id,
+        request_id: context.requestId,
+        before_data: {
+          revisionNumber: revision.revision_number,
+          categoryId: revision.category_id,
+          title: revision.title,
+          summary: revision.summary,
+          bodyMarkdown: revision.body_markdown,
+          externalUrl: revision.external_url,
+          status: revision.status,
+        },
+        after_data: {
+          revisionNumber: updatedRevision.revision_number,
+          categoryId: updatedRevision.category_id,
+          title: updatedRevision.title,
+          summary: updatedRevision.summary,
+          bodyMarkdown: updatedRevision.body_markdown,
+          externalUrl: updatedRevision.external_url,
+          status: updatedRevision.status,
+        },
+      },
+    });
+
+    return updatedRevision;
+  });
+}
+
+export async function createResourceRevision(
+  resourceId: string,
+  context: CreateResourceContext,
+  dependencies: ResourceServiceDependencies,
+) {
+  return dependencies.prisma.$transaction(async (transaction) => {
+    const resource = await transaction.resource.findUnique({
+      where: {
+        id: resourceId,
+      },
+      select: {
+        id: true,
+        created_by: true,
+        archived_at: true,
+      },
+    });
+
+    if (!resource || resource.created_by !== context.userId) {
+      throw new ResourceRevisionNotFoundError();
+    }
+
+    if (resource.archived_at !== null) {
+      throw new ResourceRevisionConflictError(
+        "An archived resource cannot receive a new revision.",
+      );
+    }
+
+    const workingRevision = await transaction.resourceRevision.findFirst({
+      where: {
+        resource_id: resourceId,
+        status: {
+          in: ["DRAFT", "PENDING_REVIEW", "CHANGES_REQUESTED", "APPROVED"],
+        },
+      },
+      select: {
+        id: true,
+        status: true,
+      },
+    });
+
+    if (workingRevision) {
+      throw new ResourceRevisionConflictError(
+        "This resource already has a working revision. Complete or resolve it before creating another.",
+      );
+    }
+
+    const publishedRevision = await transaction.resourceRevision.findFirst({
+      where: {
+        resource_id: resourceId,
+        status: "PUBLISHED",
+      },
+      orderBy: {
+        revision_number: "desc",
+      },
+      select: {
+        id: true,
+        revision_number: true,
+        category_id: true,
+        title: true,
+        summary: true,
+        body_markdown: true,
+        external_url: true,
+      },
+    });
+
+    if (!publishedRevision) {
+      throw new ResourceRevisionConflictError(
+        "A published revision is required before creating a new revision.",
+      );
+    }
+
+    const revisionNumbers = await transaction.resourceRevision.aggregate({
+      where: {
+        resource_id: resourceId,
+      },
+      _max: {
+        revision_number: true,
+      },
+    });
+
+    const nextRevisionNumber = (revisionNumbers._max.revision_number ?? 0) + 1;
+
+    // Catch unique-constraint violations only from the revision insert.
+    const revision = await (async () => {
+      try {
+        return await transaction.resourceRevision.create({
+          data: {
+            resource_id: resourceId,
+            revision_number: nextRevisionNumber,
+            category_id: publishedRevision.category_id,
+            title: publishedRevision.title,
+            summary: publishedRevision.summary,
+            body_markdown: publishedRevision.body_markdown,
+            external_url: publishedRevision.external_url,
+            status: "DRAFT",
+            created_by: context.userId,
+          },
+          include: {
+            category: {
+              select: {
+                id: true,
+                name: true,
+                slug: true,
+              },
+            },
+          },
+        });
+      } catch (error) {
+        if (isUniqueConstraintViolation(error)) {
+          throw new ResourceRevisionConflictError(
+            "A revision already exists in this state. Reload the resource and try again.",
+          );
+        }
+
+        throw error;
+      }
+    })();
+
+    await transaction.auditLog.create({
+      data: {
+        actor_user_id: context.userId,
+        actor_role_snapshot: context.actorRoleSnapshot,
+        action: "RESOURCE_REVISION_CREATED",
+        entity_type: "RESOURCE_REVISION",
+        entity_id: revision.id,
+        request_id: context.requestId,
+        after_data: {
+          resourceId,
+          sourceRevisionId: publishedRevision.id,
+          revisionId: revision.id,
+          revisionNumber: revision.revision_number,
+          categoryId: revision.category_id,
+          title: revision.title,
+          status: revision.status,
+        },
+      },
+    });
+
+    return revision;
   });
 }
 

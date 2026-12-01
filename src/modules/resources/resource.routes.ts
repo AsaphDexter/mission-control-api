@@ -2,20 +2,31 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 
 import {
   createResource,
+  createResourceRevision,
   getResourceById,
   listAllResources,
   listOwnResources,
   listPublishedResources,
+  updateResourceRevision,
   type CreateResourceInput,
   type ResourcePaginationInput,
+  type UpdateResourceRevisionInput,
 } from "./resource.service.js";
 import { userHasPermissions } from "../authorization/authorization.service.js";
 import {
   InvalidResourceInputError,
   ResourceCategoryUnavailableError,
   ResourceNotFoundError,
+  ResourceRevisionConflictError,
+  ResourceRevisionNotFoundError,
 } from "./resource.errors.js";
-import { createResourceSchema, listResourcesSchema, resourceIdSchema } from "./resource.schemas.js";
+import {
+  createResourceRevisionSchema,
+  createResourceSchema,
+  listResourcesSchema,
+  resourceIdSchema,
+  updateResourceRevisionSchema,
+} from "./resource.schemas.js";
 
 interface CreateResourceBody {
   categoryId: string;
@@ -32,6 +43,19 @@ interface ListResourcesQuery {
 
 interface ResourceIdParams {
   id: string;
+}
+
+interface ResourceRevisionParams {
+  id: string;
+  revisionId: string;
+}
+
+interface UpdateResourceRevisionBody {
+  categoryId?: string;
+  title?: string;
+  summary?: string;
+  bodyMarkdown?: string;
+  externalUrl?: string | null;
 }
 
 interface ResourceSummaryRecord {
@@ -118,6 +142,18 @@ function handleResourceError(
 
   if (error instanceof ResourceNotFoundError) {
     return reply.code(404).send(errorResponse(request.id, "RESOURCE_NOT_FOUND", error.message));
+  }
+
+  if (error instanceof ResourceRevisionNotFoundError) {
+    return reply
+      .code(404)
+      .send(errorResponse(request.id, "RESOURCE_REVISION_NOT_FOUND", error.message));
+  }
+
+  if (error instanceof ResourceRevisionConflictError) {
+    return reply
+      .code(409)
+      .send(errorResponse(request.id, "RESOURCE_REVISION_CONFLICT", error.message));
   }
 
   request.log.error({ err: error }, "Resource operation failed.");
@@ -329,6 +365,153 @@ export async function resourceRoutes(app: FastifyInstance): Promise<void> {
               ...pagination,
               total: result.total,
             },
+          },
+        });
+      } catch (error) {
+        return handleResourceError(error, request, reply);
+      }
+    },
+  );
+
+  app.patch<{
+    Params: ResourceRevisionParams;
+    Body: UpdateResourceRevisionBody;
+  }>(
+    "/api/v1/resources/:id/revisions/:revisionId",
+    {
+      preHandler: [app.authenticate, app.authorize("resources.update.own")],
+      schema: updateResourceRevisionSchema,
+      attachValidation: true,
+    },
+    async (request, reply) => {
+      if (request.validationError) {
+        return reply.code(400).send(validationErrorResponse(request.id));
+      }
+
+      const user = request.authenticatedUser;
+
+      if (!user) {
+        return reply
+          .code(401)
+          .send(
+            errorResponse(
+              request.id,
+              "UNAUTHENTICATED",
+              "A valid authenticated session is required.",
+            ),
+          );
+      }
+
+      try {
+        const actorRoleSnapshot = user.roles.includes("ADMINISTRATOR")
+          ? "ADMINISTRATOR"
+          : user.roles.includes("CONTRIBUTOR")
+            ? "CONTRIBUTOR"
+            : null;
+
+        const revision = await updateResourceRevision(
+          request.params.id,
+          request.params.revisionId,
+          request.body as UpdateResourceRevisionInput,
+          {
+            userId: user.id,
+            actorRoleSnapshot,
+            requestId: request.id,
+          },
+          {
+            prisma: app.prisma,
+          },
+        );
+
+        return reply.code(200).send({
+          data: {
+            revision: {
+              id: revision.id,
+              resourceId: revision.resource_id,
+              revisionNumber: revision.revision_number,
+              category: revision.category,
+              title: revision.title,
+              summary: revision.summary,
+              bodyMarkdown: revision.body_markdown,
+              externalUrl: revision.external_url,
+              status: revision.status,
+              createdAt: revision.created_at.toISOString(),
+              updatedAt: revision.updated_at.toISOString(),
+            },
+          },
+          meta: {
+            requestId: request.id,
+          },
+        });
+      } catch (error) {
+        return handleResourceError(error, request, reply);
+      }
+    },
+  );
+
+  app.post<{ Params: ResourceIdParams }>(
+    "/api/v1/resources/:id/revisions",
+    {
+      preHandler: [app.authenticate, app.authorize("resources.update.own")],
+      schema: createResourceRevisionSchema,
+      attachValidation: true,
+    },
+    async (request, reply) => {
+      if (request.validationError) {
+        return reply.code(400).send(validationErrorResponse(request.id));
+      }
+
+      const user = request.authenticatedUser;
+
+      if (!user) {
+        return reply
+          .code(401)
+          .send(
+            errorResponse(
+              request.id,
+              "UNAUTHENTICATED",
+              "A valid authenticated session is required.",
+            ),
+          );
+      }
+
+      try {
+        const actorRoleSnapshot = user.roles.includes("ADMINISTRATOR")
+          ? "ADMINISTRATOR"
+          : user.roles.includes("CONTRIBUTOR")
+            ? "CONTRIBUTOR"
+            : null;
+
+        const revision = await createResourceRevision(
+          request.params.id,
+          {
+            userId: user.id,
+            actorRoleSnapshot,
+            requestId: request.id,
+          },
+          {
+            prisma: app.prisma,
+          },
+        );
+
+        return reply.code(201).send({
+          data: {
+            revision: {
+              id: revision.id,
+              resourceId: revision.resource_id,
+              revisionNumber: revision.revision_number,
+              category: revision.category,
+              title: revision.title,
+              summary: revision.summary,
+              bodyMarkdown: revision.body_markdown,
+              externalUrl: revision.external_url,
+              status: revision.status,
+              createdAt: revision.created_at.toISOString(),
+              updatedAt: revision.updated_at.toISOString(),
+            },
+          },
+          meta: {
+            requestId: request.id,
           },
         });
       } catch (error) {

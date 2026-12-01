@@ -4,14 +4,18 @@ import {
   InvalidResourceInputError,
   ResourceCategoryUnavailableError,
   ResourceNotFoundError,
+  ResourceRevisionConflictError,
+  ResourceRevisionNotFoundError,
 } from "../src/modules/resources/resource.errors.js";
 
 import {
   createResource,
+  createResourceRevision,
   getResourceById,
   listAllResources,
   listOwnResources,
   listPublishedResources,
+  updateResourceRevision,
   type ResourceServiceDependencies,
 } from "../src/modules/resources/resource.service.js";
 
@@ -96,15 +100,40 @@ function createMockDependencies() {
   const createRevisionRecord = vi.fn().mockResolvedValue(REVISION);
   const createAuditRecord = vi.fn().mockResolvedValue({ id: "audit-001" });
 
+  const findResourceForUpdate = vi.fn().mockResolvedValue({
+    id: RESOURCE_ID,
+    created_by: USER_ID,
+    archived_at: null,
+  });
+
+  const findRevisionForUpdate = vi.fn().mockResolvedValue(REVISION);
+
+  const updateRevisionRecords = vi.fn().mockResolvedValue({
+    count: 1,
+  });
+
+  const findUpdatedRevision = vi.fn().mockResolvedValue(REVISION);
+
+  const aggregateRevisionNumbers = vi.fn().mockResolvedValue({
+    _max: {
+      revision_number: 2,
+    },
+  });
+
   const transactionClient = {
     resourceCategory: {
       findFirst: findActiveCategory,
     },
     resource: {
       create: createResourceRecord,
+      findUnique: findResourceForUpdate,
     },
     resourceRevision: {
       create: createRevisionRecord,
+      findFirst: findRevisionForUpdate,
+      updateMany: updateRevisionRecords,
+      findUnique: findUpdatedRevision,
+      aggregate: aggregateRevisionNumbers,
     },
     auditLog: {
       create: createAuditRecord,
@@ -137,6 +166,11 @@ function createMockDependencies() {
       createResourceRecord,
       createRevisionRecord,
       createAuditRecord,
+      findResourceForUpdate,
+      findRevisionForUpdate,
+      updateRevisionRecords,
+      findUpdatedRevision,
+      aggregateRevisionNumbers,
       runTransaction,
     },
   };
@@ -655,5 +689,583 @@ describe("Resource retrieval service", () => {
         dependencies,
       ),
     ).rejects.toBeInstanceOf(ResourceNotFoundError);
+  });
+});
+
+describe("Resource revision editing service", () => {
+  it("updates a draft revision and creates an audit record", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    const updatedRevision = {
+      ...REVISION,
+      title: "Advanced API Testing",
+    };
+
+    mocks.findUpdatedRevision.mockResolvedValue(updatedRevision);
+
+    const result = await updateResourceRevision(
+      RESOURCE_ID,
+      REVISION.id,
+      {
+        title: "  Advanced API Testing  ",
+      },
+      CONTEXT,
+      dependencies,
+    );
+
+    expect(result).toEqual(updatedRevision);
+
+    expect(mocks.findResourceForUpdate).toHaveBeenCalledWith({
+      where: {
+        id: RESOURCE_ID,
+      },
+      select: {
+        id: true,
+        created_by: true,
+        archived_at: true,
+      },
+    });
+
+    expect(mocks.findRevisionForUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          id: REVISION.id,
+          resource_id: RESOURCE_ID,
+        },
+      }),
+    );
+
+    expect(mocks.updateRevisionRecords).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          id: REVISION.id,
+          resource_id: RESOURCE_ID,
+          status: "DRAFT",
+          title: REVISION.title,
+        }),
+        data: {
+          title: "Advanced API Testing",
+        },
+      }),
+    );
+
+    expect(mocks.createAuditRecord).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          actor_user_id: USER_ID,
+          action: "RESOURCE_REVISION_UPDATED",
+          entity_type: "RESOURCE_REVISION",
+          entity_id: REVISION.id,
+          request_id: CONTEXT.requestId,
+          before_data: expect.objectContaining({
+            title: REVISION.title,
+            status: "DRAFT",
+          }),
+          after_data: expect.objectContaining({
+            title: "Advanced API Testing",
+          }),
+        }),
+      }),
+    );
+
+    expect(mocks.runTransaction).toHaveBeenCalledOnce();
+  });
+
+  it("returns a changes-requested revision to draft after editing", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    mocks.findRevisionForUpdate.mockResolvedValue({
+      ...REVISION,
+      status: "CHANGES_REQUESTED",
+      submitted_at: CREATED_AT,
+    });
+
+    mocks.findUpdatedRevision.mockResolvedValue({
+      ...REVISION,
+      status: "DRAFT",
+      submitted_at: null,
+      title: "Revised API Testing",
+    });
+
+    await updateResourceRevision(
+      RESOURCE_ID,
+      REVISION.id,
+      {
+        title: "Revised API Testing",
+      },
+      CONTEXT,
+      dependencies,
+    );
+
+    expect(mocks.updateRevisionRecords).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          status: "CHANGES_REQUESTED",
+        }),
+        data: {
+          title: "Revised API Testing",
+          status: "DRAFT",
+          submitted_at: null,
+        },
+      }),
+    );
+
+    expect(mocks.createAuditRecord).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          action: "RESOURCE_REVISION_UPDATED",
+          entity_type: "RESOURCE_REVISION",
+          entity_id: REVISION.id,
+          after_data: expect.objectContaining({
+            title: "Revised API Testing",
+            status: "DRAFT",
+          }),
+        }),
+      }),
+    );
+  });
+
+  it("rejects an update with no supplied fields", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    await expect(
+      updateResourceRevision(RESOURCE_ID, REVISION.id, {}, CONTEXT, dependencies),
+    ).rejects.toBeInstanceOf(InvalidResourceInputError);
+
+    expect(mocks.runTransaction).not.toHaveBeenCalled();
+  });
+
+  it("rejects edits by a user who does not own the resource", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    mocks.findResourceForUpdate.mockResolvedValue({
+      id: RESOURCE_ID,
+      created_by: "be1c9c0a-3d24-4a77-a1b3-123456789abc",
+      archived_at: null,
+    });
+
+    await expect(
+      updateResourceRevision(
+        RESOURCE_ID,
+        REVISION.id,
+        { title: "Unauthorised edit" },
+        CONTEXT,
+        dependencies,
+      ),
+    ).rejects.toBeInstanceOf(ResourceRevisionNotFoundError);
+
+    expect(mocks.findRevisionForUpdate).not.toHaveBeenCalled();
+    expect(mocks.updateRevisionRecords).not.toHaveBeenCalled();
+    expect(mocks.createAuditRecord).not.toHaveBeenCalled();
+  });
+
+  it("rejects edits to archived resources", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    mocks.findResourceForUpdate.mockResolvedValue({
+      ...RESOURCE,
+      archived_at: CREATED_AT,
+    });
+
+    await expect(
+      updateResourceRevision(
+        RESOURCE_ID,
+        REVISION.id,
+        { title: "Archived resource edit" },
+        CONTEXT,
+        dependencies,
+      ),
+    ).rejects.toBeInstanceOf(ResourceRevisionConflictError);
+
+    expect(mocks.findRevisionForUpdate).not.toHaveBeenCalled();
+    expect(mocks.updateRevisionRecords).not.toHaveBeenCalled();
+  });
+
+  it("rejects an update when the revision does not exist", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    mocks.findRevisionForUpdate.mockResolvedValue(null);
+
+    await expect(
+      updateResourceRevision(
+        RESOURCE_ID,
+        REVISION.id,
+        { title: "Updated title" },
+        CONTEXT,
+        dependencies,
+      ),
+    ).rejects.toBeInstanceOf(ResourceRevisionNotFoundError);
+
+    expect(mocks.updateRevisionRecords).not.toHaveBeenCalled();
+    expect(mocks.createAuditRecord).not.toHaveBeenCalled();
+  });
+
+  it.each(["PENDING_REVIEW", "APPROVED", "PUBLISHED", "REJECTED", "SUPERSEDED", "ARCHIVED"])(
+    "rejects editing a revision in %s status",
+    async (status) => {
+      const { dependencies, mocks } = createMockDependencies();
+
+      mocks.findRevisionForUpdate.mockResolvedValue({
+        ...REVISION,
+        status,
+      });
+
+      await expect(
+        updateResourceRevision(
+          RESOURCE_ID,
+          REVISION.id,
+          { title: "Attempted protected edit" },
+          CONTEXT,
+          dependencies,
+        ),
+      ).rejects.toBeInstanceOf(ResourceRevisionConflictError);
+
+      expect(mocks.updateRevisionRecords).not.toHaveBeenCalled();
+      expect(mocks.createAuditRecord).not.toHaveBeenCalled();
+    },
+  );
+
+  it("rejects an update that selects an inactive category", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    mocks.findActiveCategory.mockResolvedValue(null);
+
+    await expect(
+      updateResourceRevision(
+        RESOURCE_ID,
+        REVISION.id,
+        { categoryId: CATEGORY_ID },
+        CONTEXT,
+        dependencies,
+      ),
+    ).rejects.toBeInstanceOf(ResourceCategoryUnavailableError);
+
+    expect(mocks.updateRevisionRecords).not.toHaveBeenCalled();
+    expect(mocks.createAuditRecord).not.toHaveBeenCalled();
+  });
+
+  it("rejects a stale revision update when the database snapshot has changed", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    mocks.updateRevisionRecords.mockResolvedValue({ count: 0 });
+
+    await expect(
+      updateResourceRevision(
+        RESOURCE_ID,
+        REVISION.id,
+        { title: "Concurrent update" },
+        CONTEXT,
+        dependencies,
+      ),
+    ).rejects.toBeInstanceOf(ResourceRevisionConflictError);
+
+    expect(mocks.findUpdatedRevision).not.toHaveBeenCalled();
+    expect(mocks.createAuditRecord).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { name: "blank title", input: { title: "   " } },
+    { name: "blank summary", input: { summary: "   " } },
+    { name: "blank Markdown", input: { bodyMarkdown: "   " } },
+    { name: "invalid external URL", input: { externalUrl: "javascript:alert(1)" } },
+  ])("rejects an update with $name", async ({ input }) => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    await expect(
+      updateResourceRevision(RESOURCE_ID, REVISION.id, input, CONTEXT, dependencies),
+    ).rejects.toBeInstanceOf(InvalidResourceInputError);
+
+    expect(mocks.runTransaction).not.toHaveBeenCalled();
+  });
+
+  it("allows an existing external URL to be cleared", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    await updateResourceRevision(
+      RESOURCE_ID,
+      REVISION.id,
+      { externalUrl: null },
+      CONTEXT,
+      dependencies,
+    );
+
+    expect(mocks.updateRevisionRecords).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: {
+          external_url: null,
+        },
+      }),
+    );
+  });
+
+  it("propagates an audit-log failure during revision editing", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    mocks.createAuditRecord.mockRejectedValue(new Error("Revision audit insert failed"));
+
+    await expect(
+      updateResourceRevision(
+        RESOURCE_ID,
+        REVISION.id,
+        { title: "Updated resource title" },
+        CONTEXT,
+        dependencies,
+      ),
+    ).rejects.toThrow("Revision audit insert failed");
+
+    expect(mocks.updateRevisionRecords).toHaveBeenCalledOnce();
+    expect(mocks.createAuditRecord).toHaveBeenCalledOnce();
+  });
+});
+
+describe("Resource revision creation service", () => {
+  it("creates a new draft by cloning the latest published revision", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    const createdRevision = {
+      ...REVISION,
+      id: "de1c9c0a-3d24-4a77-a1b3-123456789abc",
+      revision_number: 3,
+      status: "DRAFT",
+    };
+
+    mocks.createRevisionRecord.mockResolvedValue(createdRevision);
+
+    mocks.findRevisionForUpdate
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(PUBLISHED_REVISION);
+
+    const result = await createResourceRevision(RESOURCE_ID, CONTEXT, dependencies);
+
+    expect(result).toEqual(createdRevision);
+    expect(result.revision_number).toBe(3);
+    expect(result.status).toBe("DRAFT");
+
+    expect(mocks.findResourceForUpdate).toHaveBeenCalledWith({
+      where: {
+        id: RESOURCE_ID,
+      },
+      select: {
+        id: true,
+        created_by: true,
+        archived_at: true,
+      },
+    });
+
+    expect(mocks.findRevisionForUpdate).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({
+        where: {
+          resource_id: RESOURCE_ID,
+          status: {
+            in: ["DRAFT", "PENDING_REVIEW", "CHANGES_REQUESTED", "APPROVED"],
+          },
+        },
+      }),
+    );
+
+    expect(mocks.findRevisionForUpdate).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({
+        where: {
+          resource_id: RESOURCE_ID,
+          status: "PUBLISHED",
+        },
+      }),
+    );
+
+    expect(mocks.aggregateRevisionNumbers).toHaveBeenCalledWith({
+      where: {
+        resource_id: RESOURCE_ID,
+      },
+      _max: {
+        revision_number: true,
+      },
+    });
+
+    expect(mocks.createRevisionRecord).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: {
+          resource_id: RESOURCE_ID,
+          revision_number: 3,
+          category_id: PUBLISHED_REVISION.category_id,
+          title: PUBLISHED_REVISION.title,
+          summary: PUBLISHED_REVISION.summary,
+          body_markdown: PUBLISHED_REVISION.body_markdown,
+          external_url: PUBLISHED_REVISION.external_url,
+          status: "DRAFT",
+          created_by: USER_ID,
+        },
+      }),
+    );
+
+    expect(mocks.createAuditRecord).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          actor_user_id: USER_ID,
+          action: "RESOURCE_REVISION_CREATED",
+          entity_type: "RESOURCE_REVISION",
+          request_id: CONTEXT.requestId,
+          after_data: expect.objectContaining({
+            sourceRevisionId: PUBLISHED_REVISION.id,
+            revisionNumber: 3,
+            status: "DRAFT",
+          }),
+        }),
+      }),
+    );
+
+    expect(mocks.runTransaction).toHaveBeenCalledOnce();
+  });
+
+  it.each(["DRAFT", "PENDING_REVIEW", "CHANGES_REQUESTED", "APPROVED"])(
+    "rejects creating a revision when a working %s revision exists",
+    async (status) => {
+      const { dependencies, mocks } = createMockDependencies();
+
+      mocks.findRevisionForUpdate.mockResolvedValue({
+        ...REVISION,
+        status,
+      });
+
+      await expect(
+        createResourceRevision(RESOURCE_ID, CONTEXT, dependencies),
+      ).rejects.toBeInstanceOf(ResourceRevisionConflictError);
+
+      expect(mocks.createRevisionRecord).not.toHaveBeenCalled();
+      expect(mocks.aggregateRevisionNumbers).not.toHaveBeenCalled();
+      expect(mocks.createAuditRecord).not.toHaveBeenCalled();
+    },
+  );
+
+  it("rejects creating a revision for a nonexistent resource", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    mocks.findResourceForUpdate.mockResolvedValue(null);
+
+    await expect(createResourceRevision(RESOURCE_ID, CONTEXT, dependencies)).rejects.toBeInstanceOf(
+      ResourceRevisionNotFoundError,
+    );
+
+    expect(mocks.findRevisionForUpdate).not.toHaveBeenCalled();
+    expect(mocks.createRevisionRecord).not.toHaveBeenCalled();
+  });
+
+  it("rejects creating a revision for another user's resource", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    mocks.findResourceForUpdate.mockResolvedValue({
+      ...RESOURCE,
+      created_by: "be1c9c0a-3d24-4a77-a1b3-123456789abc",
+    });
+
+    await expect(createResourceRevision(RESOURCE_ID, CONTEXT, dependencies)).rejects.toBeInstanceOf(
+      ResourceRevisionNotFoundError,
+    );
+
+    expect(mocks.findRevisionForUpdate).not.toHaveBeenCalled();
+    expect(mocks.createRevisionRecord).not.toHaveBeenCalled();
+  });
+
+  it("rejects creating a revision for an archived resource", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    mocks.findResourceForUpdate.mockResolvedValue({
+      ...RESOURCE,
+      archived_at: CREATED_AT,
+    });
+
+    await expect(createResourceRevision(RESOURCE_ID, CONTEXT, dependencies)).rejects.toBeInstanceOf(
+      ResourceRevisionConflictError,
+    );
+
+    expect(mocks.findRevisionForUpdate).not.toHaveBeenCalled();
+    expect(mocks.createRevisionRecord).not.toHaveBeenCalled();
+  });
+
+  it("rejects creating a revision when no published revision exists", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    mocks.findRevisionForUpdate.mockResolvedValueOnce(null).mockResolvedValueOnce(null);
+
+    await expect(createResourceRevision(RESOURCE_ID, CONTEXT, dependencies)).rejects.toBeInstanceOf(
+      ResourceRevisionConflictError,
+    );
+
+    expect(mocks.aggregateRevisionNumbers).not.toHaveBeenCalled();
+    expect(mocks.createRevisionRecord).not.toHaveBeenCalled();
+    expect(mocks.createAuditRecord).not.toHaveBeenCalled();
+  });
+
+  it("converts a concurrent revision creation uniqueness violation into a conflict", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    mocks.findRevisionForUpdate
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(PUBLISHED_REVISION);
+
+    mocks.createRevisionRecord.mockRejectedValue({
+      code: "P2002",
+    });
+
+    await expect(createResourceRevision(RESOURCE_ID, CONTEXT, dependencies)).rejects.toBeInstanceOf(
+      ResourceRevisionConflictError,
+    );
+
+    expect(mocks.createRevisionRecord).toHaveBeenCalledOnce();
+    expect(mocks.createAuditRecord).not.toHaveBeenCalled();
+  });
+
+  it("propagates an audit-log P2002 error without converting it into a revision conflict", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    mocks.findRevisionForUpdate
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(PUBLISHED_REVISION);
+
+    mocks.createRevisionRecord.mockResolvedValue({
+      ...REVISION,
+      revision_number: 3,
+      status: "DRAFT",
+    });
+
+    const auditError = {
+      code: "P2002",
+      message: "Audit log unique constraint violation",
+    };
+
+    mocks.createAuditRecord.mockRejectedValue(auditError);
+
+    await expect(createResourceRevision(RESOURCE_ID, CONTEXT, dependencies)).rejects.toBe(
+      auditError,
+    );
+
+    expect(mocks.createRevisionRecord).toHaveBeenCalledOnce();
+    expect(mocks.createAuditRecord).toHaveBeenCalledOnce();
+  });
+
+  it("propagates an audit-log failure during new revision creation", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    const createdRevision = {
+      ...REVISION,
+      revision_number: 3,
+      status: "DRAFT",
+    };
+
+    mocks.findRevisionForUpdate
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(PUBLISHED_REVISION);
+
+    mocks.createRevisionRecord.mockResolvedValue(createdRevision);
+
+    mocks.createAuditRecord.mockRejectedValue(new Error("Revision creation audit failed"));
+
+    await expect(createResourceRevision(RESOURCE_ID, CONTEXT, dependencies)).rejects.toThrow(
+      "Revision creation audit failed",
+    );
+
+    expect(mocks.createRevisionRecord).toHaveBeenCalledOnce();
+    expect(mocks.createAuditRecord).toHaveBeenCalledOnce();
   });
 });

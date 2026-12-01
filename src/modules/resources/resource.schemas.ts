@@ -65,3 +65,64 @@ export const createResourceSchema = {
     },
   },
 } as const;
+
+export const updateResourceRevisionSchema = {
+  params: {
+    type: "object",
+    additionalProperties: false,
+    required: ["id", "revisionId"],
+    properties: {
+      id: {
+        type: "string",
+        pattern: UUID_PATTERN,
+      },
+      revisionId: {
+        type: "string",
+        pattern: UUID_PATTERN,
+      },
+    },
+  },
+  body: {
+    type: "object",
+    additionalProperties: false,
+    minProperties: 1,
+    properties: {
+      categoryId: {
+        type: "string",
+        pattern: UUID_PATTERN,
+      },
+      title: {
+        type: "string",
+        minLength: 1,
+        maxLength: 200,
+      },
+      summary: {
+        type: "string",
+        minLength: 1,
+        maxLength: 500,
+      },
+      bodyMarkdown: {
+        type: "string",
+        minLength: 1,
+      },
+      externalUrl: {
+        type: ["string", "null"],
+        maxLength: 2048,
+      },
+    },
+  },
+} as const;
+
+export const createResourceRevisionSchema = {
+  params: {
+    type: "object",
+    additionalProperties: false,
+    required: ["id"],
+    properties: {
+      id: {
+        type: "string",
+        pattern: UUID_PATTERN,
+      },
+    },
+  },
+} as const;
