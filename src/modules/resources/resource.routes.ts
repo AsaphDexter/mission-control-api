@@ -7,6 +7,7 @@ import {
   listAllResources,
   listOwnResources,
   listPublishedResources,
+  submitResourceRevision,
   updateResourceRevision,
   type CreateResourceInput,
   type ResourcePaginationInput,
@@ -25,6 +26,7 @@ import {
   createResourceSchema,
   listResourcesSchema,
   resourceIdSchema,
+  submitResourceRevisionSchema,
   updateResourceRevisionSchema,
 } from "./resource.schemas.js";
 
@@ -506,6 +508,79 @@ export async function resourceRoutes(app: FastifyInstance): Promise<void> {
               bodyMarkdown: revision.body_markdown,
               externalUrl: revision.external_url,
               status: revision.status,
+              createdAt: revision.created_at.toISOString(),
+              updatedAt: revision.updated_at.toISOString(),
+            },
+          },
+          meta: {
+            requestId: request.id,
+          },
+        });
+      } catch (error) {
+        return handleResourceError(error, request, reply);
+      }
+    },
+  );
+
+  app.post<{ Params: ResourceRevisionParams }>(
+    "/api/v1/resources/:id/revisions/:revisionId/submit",
+    {
+      preHandler: [app.authenticate, app.authorize("resources.submit.own")],
+      schema: submitResourceRevisionSchema,
+      attachValidation: true,
+    },
+    async (request, reply) => {
+      if (request.validationError) {
+        return reply.code(400).send(validationErrorResponse(request.id));
+      }
+
+      const user = request.authenticatedUser;
+
+      if (!user) {
+        return reply
+          .code(401)
+          .send(
+            errorResponse(
+              request.id,
+              "UNAUTHENTICATED",
+              "A valid authenticated session is required.",
+            ),
+          );
+      }
+
+      try {
+        const actorRoleSnapshot = user.roles.includes("ADMINISTRATOR")
+          ? "ADMINISTRATOR"
+          : user.roles.includes("CONTRIBUTOR")
+            ? "CONTRIBUTOR"
+            : null;
+
+        const revision = await submitResourceRevision(
+          request.params.id,
+          request.params.revisionId,
+          {
+            userId: user.id,
+            actorRoleSnapshot,
+            requestId: request.id,
+          },
+          {
+            prisma: app.prisma,
+          },
+        );
+
+        return reply.code(200).send({
+          data: {
+            revision: {
+              id: revision.id,
+              resourceId: revision.resource_id,
+              revisionNumber: revision.revision_number,
+              category: revision.category,
+              title: revision.title,
+              summary: revision.summary,
+              bodyMarkdown: revision.body_markdown,
+              externalUrl: revision.external_url,
+              status: revision.status,
+              submittedAt: revision.submitted_at?.toISOString() ?? null,
               createdAt: revision.created_at.toISOString(),
               updatedAt: revision.updated_at.toISOString(),
             },

@@ -1233,4 +1233,239 @@ describe("Resource HTTP routes", () => {
     expect(createRevisionRecord).toHaveBeenCalledOnce();
     expect(createAuditRecord).toHaveBeenCalledOnce();
   });
+
+  it("allows an authorised contributor to submit a draft revision for review", async () => {
+    grantPermissions("resources.submit.own");
+
+    const submittedAt = new Date("2026-12-02T10:00:00.000Z");
+
+    findUpdatedRevision.mockResolvedValue({
+      ...REVISION,
+      status: "PENDING_REVIEW",
+      submitted_at: submittedAt,
+    });
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/v1/resources/${RESOURCE_ID}/revisions/${REVISION_ID}/submit`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+
+    expect(response.json()).toMatchObject({
+      data: {
+        revision: {
+          id: REVISION_ID,
+          resourceId: RESOURCE_ID,
+          revisionNumber: 1,
+          title: REVISION.title,
+          status: "PENDING_REVIEW",
+          submittedAt: submittedAt.toISOString(),
+        },
+      },
+      meta: {
+        requestId: expect.any(String),
+      },
+    });
+
+    expect(updateRevisionRecords).toHaveBeenCalledWith({
+      where: expect.objectContaining({
+        id: REVISION_ID,
+        resource_id: RESOURCE_ID,
+        status: "DRAFT",
+        submitted_at: null,
+      }),
+      data: {
+        status: "PENDING_REVIEW",
+        submitted_at: expect.any(Date),
+      },
+    });
+
+    expect(createAuditRecord).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          action: "RESOURCE_REVISION_SUBMITTED",
+          entity_type: "RESOURCE_REVISION",
+          entity_id: REVISION_ID,
+        }),
+      }),
+    );
+  });
+
+  it("rejects unauthenticated revision submission", async () => {
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/v1/resources/${RESOURCE_ID}/revisions/${REVISION_ID}/submit`,
+    });
+
+    expect(response.statusCode).toBe(401);
+    expect(runTransaction).not.toHaveBeenCalled();
+  });
+
+  it("rejects revision submission without resources.submit.own permission", async () => {
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/v1/resources/${RESOURCE_ID}/revisions/${REVISION_ID}/submit`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expectError(response, 403, "FORBIDDEN");
+    expect(runTransaction).not.toHaveBeenCalled();
+  });
+
+  it("hides another user's resource when they attempt to submit its revision", async () => {
+    grantPermissions("resources.submit.own");
+
+    findResourceForUpdate.mockResolvedValue({
+      ...RESOURCE,
+      created_by: "be1c9c0a-3d24-4a77-a1b3-123456789abc",
+    });
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/v1/resources/${RESOURCE_ID}/revisions/${REVISION_ID}/submit`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expectError(response, 404, "RESOURCE_REVISION_NOT_FOUND");
+    expect(updateRevisionRecords).not.toHaveBeenCalled();
+    expect(createAuditRecord).not.toHaveBeenCalled();
+  });
+
+  it("returns HTTP 409 when submitting a revision belonging to an archived resource", async () => {
+    grantPermissions("resources.submit.own");
+
+    findResourceForUpdate.mockResolvedValue({
+      ...RESOURCE,
+      archived_at: CREATED_AT,
+    });
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/v1/resources/${RESOURCE_ID}/revisions/${REVISION_ID}/submit`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expectError(response, 409, "RESOURCE_REVISION_CONFLICT");
+    expect(updateRevisionRecords).not.toHaveBeenCalled();
+  });
+
+  it("returns HTTP 404 when the revision to submit does not exist", async () => {
+    grantPermissions("resources.submit.own");
+    findRevisionForUpdate.mockResolvedValue(null);
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/v1/resources/${RESOURCE_ID}/revisions/${REVISION_ID}/submit`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expectError(response, 404, "RESOURCE_REVISION_NOT_FOUND");
+    expect(updateRevisionRecords).not.toHaveBeenCalled();
+    expect(createAuditRecord).not.toHaveBeenCalled();
+  });
+
+  it("returns HTTP 409 when attempting to submit a revision already pending review", async () => {
+    grantPermissions("resources.submit.own");
+
+    findRevisionForUpdate.mockResolvedValue({
+      ...REVISION,
+      status: "PENDING_REVIEW",
+      submitted_at: CREATED_AT,
+    });
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/v1/resources/${RESOURCE_ID}/revisions/${REVISION_ID}/submit`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expectError(response, 409, "RESOURCE_REVISION_CONFLICT");
+    expect(updateRevisionRecords).not.toHaveBeenCalled();
+  });
+
+  it("rejects submission with a malformed resource UUID", async () => {
+    grantPermissions("resources.submit.own");
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/v1/resources/not-a-uuid/revisions/${REVISION_ID}/submit`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expectError(response, 400, "VALIDATION_ERROR");
+    expect(runTransaction).not.toHaveBeenCalled();
+  });
+
+  it("rejects submission with a malformed revision UUID", async () => {
+    grantPermissions("resources.submit.own");
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/v1/resources/${RESOURCE_ID}/revisions/not-a-uuid/submit`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expectError(response, 400, "VALIDATION_ERROR");
+    expect(runTransaction).not.toHaveBeenCalled();
+  });
+
+  it("returns HTTP 500 when submission audit logging fails", async () => {
+    grantPermissions("resources.submit.own");
+
+    findUpdatedRevision.mockResolvedValue({
+      ...REVISION,
+      status: "PENDING_REVIEW",
+      submitted_at: CREATED_AT,
+    });
+
+    createAuditRecord.mockRejectedValue(new Error("Revision submission audit failed"));
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/v1/resources/${RESOURCE_ID}/revisions/${REVISION_ID}/submit`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expectError(response, 500, "INTERNAL_SERVER_ERROR");
+    expect(updateRevisionRecords).toHaveBeenCalledOnce();
+    expect(createAuditRecord).toHaveBeenCalledOnce();
+  });
 });

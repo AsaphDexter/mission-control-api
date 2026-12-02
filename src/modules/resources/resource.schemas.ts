@@ -126,3 +126,21 @@ export const createResourceRevisionSchema = {
     },
   },
 } as const;
+
+export const submitResourceRevisionSchema = {
+  params: {
+    type: "object",
+    additionalProperties: false,
+    required: ["id", "revisionId"],
+    properties: {
+      id: {
+        type: "string",
+        pattern: UUID_PATTERN,
+      },
+      revisionId: {
+        type: "string",
+        pattern: UUID_PATTERN,
+      },
+    },
+  },
+} as const;

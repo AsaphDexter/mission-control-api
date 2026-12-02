@@ -502,6 +502,146 @@ export async function createResourceRevision(
   });
 }
 
+export async function submitResourceRevision(
+  resourceId: string,
+  revisionId: string,
+  context: CreateResourceContext,
+  dependencies: ResourceServiceDependencies,
+) {
+  return dependencies.prisma.$transaction(async (transaction) => {
+    const resource = await transaction.resource.findUnique({
+      where: {
+        id: resourceId,
+      },
+      select: {
+        id: true,
+        created_by: true,
+        archived_at: true,
+      },
+    });
+
+    if (!resource || resource.created_by !== context.userId) {
+      throw new ResourceRevisionNotFoundError();
+    }
+
+    if (resource.archived_at !== null) {
+      throw new ResourceRevisionConflictError(
+        "An archived resource cannot be submitted for review.",
+      );
+    }
+
+    const revision = await transaction.resourceRevision.findFirst({
+      where: {
+        id: revisionId,
+        resource_id: resourceId,
+      },
+      select: {
+        id: true,
+        resource_id: true,
+        revision_number: true,
+        category_id: true,
+        title: true,
+        summary: true,
+        body_markdown: true,
+        external_url: true,
+        status: true,
+        submitted_at: true,
+      },
+    });
+
+    if (!revision) {
+      throw new ResourceRevisionNotFoundError();
+    }
+
+    if (revision.status !== "DRAFT" || revision.submitted_at !== null) {
+      throw new ResourceRevisionConflictError(
+        "Only unsubmitted draft revisions can be submitted for review.",
+      );
+    }
+
+    const submittedAt = new Date();
+
+    // Compare-and-swap prevents submission against a revision
+    // whose content or lifecycle state changed after it was read.
+    const updateResult = await transaction.resourceRevision.updateMany({
+      where: {
+        id: revision.id,
+        resource_id: resourceId,
+        revision_number: revision.revision_number,
+        category_id: revision.category_id,
+        title: revision.title,
+        summary: revision.summary,
+        body_markdown: revision.body_markdown,
+        external_url: revision.external_url,
+        status: "DRAFT",
+        submitted_at: null,
+      },
+      data: {
+        status: "PENDING_REVIEW",
+        submitted_at: submittedAt,
+      },
+    });
+
+    if (updateResult.count !== 1) {
+      throw new ResourceRevisionConflictError(
+        "The revision changed before it could be submitted. Reload it and try again.",
+      );
+    }
+
+    const submittedRevision = await transaction.resourceRevision.findUnique({
+      where: {
+        id: revision.id,
+      },
+      include: {
+        category: {
+          select: {
+            id: true,
+            name: true,
+            slug: true,
+          },
+        },
+      },
+    });
+
+    if (!submittedRevision) {
+      throw new ResourceRevisionNotFoundError();
+    }
+
+    await transaction.auditLog.create({
+      data: {
+        actor_user_id: context.userId,
+        actor_role_snapshot: context.actorRoleSnapshot,
+        action: "RESOURCE_REVISION_SUBMITTED",
+        entity_type: "RESOURCE_REVISION",
+        entity_id: revision.id,
+        request_id: context.requestId,
+        before_data: {
+          revisionNumber: revision.revision_number,
+          categoryId: revision.category_id,
+          title: revision.title,
+          summary: revision.summary,
+          bodyMarkdown: revision.body_markdown,
+          externalUrl: revision.external_url,
+          status: revision.status,
+          submittedAt: null,
+        },
+        after_data: {
+          revisionNumber: submittedRevision.revision_number,
+          categoryId: submittedRevision.category_id,
+          title: submittedRevision.title,
+          summary: submittedRevision.summary,
+          bodyMarkdown: submittedRevision.body_markdown,
+          externalUrl: submittedRevision.external_url,
+          status: submittedRevision.status,
+          submittedAt: submittedRevision.submitted_at?.toISOString() ?? null,
+        },
+      },
+    });
+
+    return submittedRevision;
+  });
+}
+
 export interface ResourcePaginationInput {
   limit: number;
   offset: number;
