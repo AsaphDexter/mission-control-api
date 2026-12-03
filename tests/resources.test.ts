@@ -1879,5 +1879,4 @@ describe("Resource HTTP routes", () => {
     expectError(response, 400, "VALIDATION_ERROR");
     expect(runTransaction).not.toHaveBeenCalled();
   });
-
 });
