@@ -5,6 +5,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { getPrismaClient } from "../../src/lib/prisma.js";
 import {
   createResourceRevision,
+  listResourceReviewQueue,
   submitResourceRevision,
   updateResourceRevision,
 } from "../../src/modules/resources/resource.service.js";
@@ -33,6 +34,7 @@ const prisma = getPrismaClient();
 const TEST_EMAIL = "resource-revisions-integration@mission-control.test";
 
 let userId: string;
+let otherOwnerId: string;
 let categoryId: string;
 
 beforeAll(async () => {
@@ -58,6 +60,29 @@ beforeAll(async () => {
   });
 
   userId = user.id;
+
+  const otherOwner = await prisma.user.upsert({
+    where: {
+      email: "resource-review-queue-other-owner@mission-control.test",
+    },
+    update: {
+      status: "ACTIVE",
+      email_verified_at: new Date(),
+    },
+    create: {
+      email: "resource-review-queue-other-owner@mission-control.test",
+      password_hash: "integration-test-only-password-hash",
+      first_name: "Other",
+      last_name: "Resource Owner",
+      status: "ACTIVE",
+      email_verified_at: new Date(),
+    },
+    select: {
+      id: true,
+    },
+  });
+
+  otherOwnerId = otherOwner.id;
 
   const category = await prisma.resourceCategory.create({
     data: {
@@ -132,6 +157,43 @@ async function createDraftRevision(resourceId: string, revisionNumber = 2) {
       created_by: userId,
     },
   });
+}
+
+async function createPendingReviewFixture(
+  ownerId: string,
+  title: string,
+  submittedAt: Date,
+  archived = false,
+) {
+  const resource = await prisma.resource.create({
+    data: {
+      created_by: ownerId,
+      archived_at: archived ? submittedAt : null,
+    },
+    select: {
+      id: true,
+    },
+  });
+
+  const revision = await prisma.resourceRevision.create({
+    data: {
+      resource_id: resource.id,
+      revision_number: 1,
+      category_id: categoryId,
+      title,
+      summary: `${title} summary.`,
+      body_markdown: `# ${title}\n\nIntegration queue content.`,
+      external_url: null,
+      status: "PENDING_REVIEW",
+      created_by: ownerId,
+      submitted_at: submittedAt,
+    },
+  });
+
+  return {
+    resource,
+    revision,
+  };
 }
 
 describe("PostgreSQL resource revision management", () => {
@@ -524,5 +586,129 @@ describe("PostgreSQL resource revision management", () => {
 
     expect(persistedRevision?.title).toBe(publishedRevision.title);
     expect(persistedRevision?.status).toBe("PUBLISHED");
+  });
+
+  it("lists pending submissions across owners in FIFO order, excludes archived resources, and paginates", async () => {
+    const activePendingWhere = {
+      status: "PENDING_REVIEW" as const,
+      resource: {
+        is: {
+          archived_at: null,
+        },
+      },
+    };
+
+    // Existing fixtures remain in this disposable database.
+    // Count timestamped submissions so the test can paginate past them.
+    const [baselineTotal, baselineDatedCount, latestSubmission] = await Promise.all([
+      prisma.resourceRevision.count({
+        where: activePendingWhere,
+      }),
+      prisma.resourceRevision.count({
+        where: {
+          ...activePendingWhere,
+          submitted_at: {
+            not: null,
+          },
+        },
+      }),
+      prisma.resourceRevision.aggregate({
+        where: activePendingWhere,
+        _max: {
+          submitted_at: true,
+        },
+      }),
+    ]);
+
+    // Place this test's submissions after all existing dated submissions.
+    // This makes the test independent of fixtures retained by earlier runs.
+    const baseTime = new Date(
+      Math.max(Date.now(), latestSubmission._max.submitted_at?.getTime() ?? 0) + 60_000,
+    );
+
+    const firstSubmission = await createPendingReviewFixture(
+      userId,
+      "Review Queue FIFO First",
+      baseTime,
+    );
+
+    const secondSubmission = await createPendingReviewFixture(
+      otherOwnerId,
+      "Review Queue FIFO Second",
+      new Date(baseTime.getTime() + 1_000),
+    );
+
+    const tiedSubmissionA = await createPendingReviewFixture(
+      otherOwnerId,
+      "Review Queue FIFO Tie A",
+      new Date(baseTime.getTime() + 2_000),
+    );
+
+    const tiedSubmissionB = await createPendingReviewFixture(
+      userId,
+      "Review Queue FIFO Tie B",
+      new Date(baseTime.getTime() + 2_000),
+    );
+
+    const archivedSubmission = await createPendingReviewFixture(
+      otherOwnerId,
+      "Review Queue Archived Submission",
+      new Date(baseTime.getTime() - 1_000),
+      true,
+    );
+
+    // A draft must not appear in the pending-review queue.
+    const draftResource = await prisma.resource.create({
+      data: {
+        created_by: userId,
+      },
+      select: {
+        id: true,
+      },
+    });
+
+    const draftRevision = await createDraftRevision(draftResource.id, 1);
+
+    const firstPage = await listResourceReviewQueue(
+      {
+        limit: 2,
+        offset: baselineDatedCount,
+      },
+      {
+        prisma,
+      },
+    );
+
+    const secondPage = await listResourceReviewQueue(
+      {
+        limit: 2,
+        offset: baselineDatedCount + 2,
+      },
+      {
+        prisma,
+      },
+    );
+
+    expect(firstPage.total).toBe(baselineTotal + 4);
+
+    expect(firstPage.revisions.map((revision) => revision.id)).toEqual([
+      firstSubmission.revision.id,
+      secondSubmission.revision.id,
+    ]);
+
+    // The queue must include revisions belonging to other resource owners.
+    expect(firstPage.revisions[1]?.author.id).toBe(otherOwnerId);
+
+    // Equal submission timestamps must use revision ID as a stable tie-breaker.
+    const expectedTiedIds = [tiedSubmissionA.revision.id, tiedSubmissionB.revision.id].sort();
+
+    expect(secondPage.revisions.map((revision) => revision.id)).toEqual(expectedTiedIds);
+
+    const returnedRevisionIds = [...firstPage.revisions, ...secondPage.revisions].map(
+      (revision) => revision.id,
+    );
+
+    expect(returnedRevisionIds).not.toContain(archivedSubmission.revision.id);
+    expect(returnedRevisionIds).not.toContain(draftRevision.id);
   });
 });

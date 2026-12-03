@@ -15,6 +15,7 @@ import {
   listAllResources,
   listOwnResources,
   listPublishedResources,
+  listResourceReviewQueue,
   submitResourceRevision,
   updateResourceRevision,
   type ResourceServiceDependencies,
@@ -95,6 +96,8 @@ function createMockDependencies() {
   const findResourceCount = vi.fn().mockResolvedValue(0);
   const findResources = vi.fn().mockResolvedValue([]);
   const findResourceById = vi.fn().mockResolvedValue(null);
+  const countReviewQueueRevisions = vi.fn().mockResolvedValue(0);
+  const findReviewQueueRevisions = vi.fn().mockResolvedValue([]);
 
   const findActiveCategory = vi.fn().mockResolvedValue(CATEGORY);
   const createResourceRecord = vi.fn().mockResolvedValue(RESOURCE);
@@ -153,6 +156,10 @@ function createMockDependencies() {
         findMany: findResources,
         findUnique: findResourceById,
       },
+      resourceRevision: {
+        count: countReviewQueueRevisions,
+        findMany: findReviewQueueRevisions,
+      },
       $transaction: runTransaction,
     },
   } as unknown as ResourceServiceDependencies;
@@ -163,6 +170,8 @@ function createMockDependencies() {
       findResourceCount,
       findResources,
       findResourceById,
+      countReviewQueueRevisions,
+      findReviewQueueRevisions,
       findActiveCategory,
       createResourceRecord,
       createRevisionRecord,
@@ -690,6 +699,109 @@ describe("Resource retrieval service", () => {
         dependencies,
       ),
     ).rejects.toBeInstanceOf(ResourceNotFoundError);
+  });
+});
+
+describe("Resource review queue service", () => {
+  it("returns pending revisions in FIFO order with archived resources excluded", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    const reviewQueueRevision = {
+      ...REVISION,
+      status: "PENDING_REVIEW",
+      submitted_at: CREATED_AT,
+      author: {
+        id: USER_ID,
+        first_name: "Michael",
+        last_name: "Ejeh",
+        display_name: "Michael Ejeh",
+      },
+    };
+
+    mocks.countReviewQueueRevisions.mockResolvedValue(1);
+    mocks.findReviewQueueRevisions.mockResolvedValue([reviewQueueRevision]);
+
+    const result = await listResourceReviewQueue({ limit: 10, offset: 5 }, dependencies);
+
+    expect(result).toEqual({
+      revisions: [reviewQueueRevision],
+      total: 1,
+    });
+
+    const expectedWhere = {
+      status: "PENDING_REVIEW",
+      resource: {
+        is: {
+          archived_at: null,
+        },
+      },
+    };
+
+    expect(mocks.countReviewQueueRevisions).toHaveBeenCalledWith({
+      where: expectedWhere,
+    });
+
+    expect(mocks.findReviewQueueRevisions).toHaveBeenCalledWith({
+      where: expectedWhere,
+      orderBy: [
+        {
+          submitted_at: {
+            sort: "asc",
+            nulls: "last",
+          },
+        },
+        {
+          id: "asc",
+        },
+      ],
+      skip: 5,
+      take: 10,
+      select: {
+        id: true,
+        resource_id: true,
+        revision_number: true,
+        title: true,
+        summary: true,
+        body_markdown: true,
+        external_url: true,
+        status: true,
+        submitted_at: true,
+        created_at: true,
+        updated_at: true,
+        category: {
+          select: {
+            id: true,
+            name: true,
+            slug: true,
+          },
+        },
+        author: {
+          select: {
+            id: true,
+            first_name: true,
+            last_name: true,
+            display_name: true,
+          },
+        },
+      },
+    });
+  });
+
+  it("returns an empty queue when no revisions are pending review", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    mocks.countReviewQueueRevisions.mockResolvedValue(0);
+    mocks.findReviewQueueRevisions.mockResolvedValue([]);
+
+    const result = await listResourceReviewQueue({ limit: 20, offset: 0 }, dependencies);
+
+    expect(result).toEqual({
+      revisions: [],
+      total: 0,
+    });
+
+    expect(mocks.countReviewQueueRevisions).toHaveBeenCalledOnce();
+    expect(mocks.findReviewQueueRevisions).toHaveBeenCalledOnce();
   });
 });
 

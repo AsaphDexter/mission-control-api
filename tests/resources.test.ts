@@ -22,6 +22,8 @@ const findRolePermissions = vi.fn();
 const findResourceCount = vi.fn();
 const findResources = vi.fn();
 const findResourceById = vi.fn();
+const countReviewQueueRevisions = vi.fn();
+const findReviewQueueRevisions = vi.fn();
 
 const findActiveCategory = vi.fn();
 const createResourceRecord = vi.fn();
@@ -70,6 +72,10 @@ const prismaMock = {
     count: findResourceCount,
     findMany: findResources,
     findUnique: findResourceById,
+  },
+  resourceRevision: {
+    count: countReviewQueueRevisions,
+    findMany: findReviewQueueRevisions,
   },
   $transaction: runTransaction,
   $disconnect: disconnect,
@@ -186,6 +192,8 @@ describe("Resource HTTP routes", () => {
     findResourceCount.mockReset().mockResolvedValue(0);
     findResources.mockReset().mockResolvedValue([]);
     findResourceById.mockReset().mockResolvedValue(RESOURCE_WITH_REVISIONS);
+    countReviewQueueRevisions.mockReset().mockResolvedValue(0);
+    findReviewQueueRevisions.mockReset().mockResolvedValue([]);
 
     findActiveCategory.mockReset().mockResolvedValue(CATEGORY);
     createResourceRecord.mockReset().mockResolvedValue(RESOURCE);
@@ -1467,5 +1475,158 @@ describe("Resource HTTP routes", () => {
     expectError(response, 500, "INTERNAL_SERVER_ERROR");
     expect(updateRevisionRecords).toHaveBeenCalledOnce();
     expect(createAuditRecord).toHaveBeenCalledOnce();
+  });
+
+  it("lists pending revisions for an authorised reviewer with pagination", async () => {
+    findUser.mockResolvedValue(activeUser("ADMINISTRATOR"));
+    grantPermissions("resources.review");
+
+    const reviewQueueRevision = {
+      ...REVISION,
+      status: "PENDING_REVIEW",
+      submitted_at: CREATED_AT,
+      author: {
+        id: TEST_USER_ID,
+        first_name: "Amina",
+        last_name: "Okafor",
+        display_name: "Amina",
+      },
+    };
+
+    countReviewQueueRevisions.mockResolvedValue(1);
+    findReviewQueueRevisions.mockResolvedValue([reviewQueueRevision]);
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/api/v1/resources/review-queue?limit=10&offset=5",
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+
+    const body = response.json();
+
+    expect(body.data.revisions).toHaveLength(1);
+    expect(body.data.revisions[0]).toMatchObject({
+      id: REVISION_ID,
+      resourceId: RESOURCE_ID,
+      revisionNumber: 1,
+      title: REVISION.title,
+      summary: REVISION.summary,
+      bodyMarkdown: REVISION.body_markdown,
+      externalUrl: null,
+      status: "PENDING_REVIEW",
+      submittedAt: CREATED_AT.toISOString(),
+      createdAt: CREATED_AT.toISOString(),
+      updatedAt: CREATED_AT.toISOString(),
+      category: CATEGORY,
+      author: {
+        id: TEST_USER_ID,
+        firstName: "Amina",
+        lastName: "Okafor",
+        displayName: "Amina",
+      },
+    });
+
+    expect(body.data.revisions[0].author).not.toHaveProperty("email");
+
+    expect(body.meta).toMatchObject({
+      requestId: expect.any(String),
+      pagination: {
+        limit: 10,
+        offset: 5,
+        total: 1,
+      },
+    });
+
+    expect(countReviewQueueRevisions).toHaveBeenCalledOnce();
+    expect(findReviewQueueRevisions).toHaveBeenCalledWith(
+      expect.objectContaining({
+        skip: 5,
+        take: 10,
+      }),
+    );
+  });
+
+  it("rejects unauthenticated access to the reviewer queue", async () => {
+    const response = await app.inject({
+      method: "GET",
+      url: "/api/v1/resources/review-queue",
+    });
+
+    expect(response.statusCode).toBe(401);
+    expect(countReviewQueueRevisions).not.toHaveBeenCalled();
+    expect(findReviewQueueRevisions).not.toHaveBeenCalled();
+  });
+
+  it("rejects users without resources.review permission", async () => {
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/api/v1/resources/review-queue",
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expectError(response, 403, "FORBIDDEN");
+    expect(countReviewQueueRevisions).not.toHaveBeenCalled();
+    expect(findReviewQueueRevisions).not.toHaveBeenCalled();
+  });
+
+  it("rejects invalid reviewer queue pagination parameters", async () => {
+    findUser.mockResolvedValue(activeUser("ADMINISTRATOR"));
+    grantPermissions("resources.review");
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/api/v1/resources/review-queue?limit=0&unexpected=true",
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expectError(response, 400, "VALIDATION_ERROR");
+    expect(countReviewQueueRevisions).not.toHaveBeenCalled();
+    expect(findReviewQueueRevisions).not.toHaveBeenCalled();
+  });
+
+  it("returns an empty reviewer queue when no submissions are pending", async () => {
+    findUser.mockResolvedValue(activeUser("ADMINISTRATOR"));
+    grantPermissions("resources.review");
+
+    countReviewQueueRevisions.mockResolvedValue(0);
+    findReviewQueueRevisions.mockResolvedValue([]);
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/api/v1/resources/review-queue",
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({
+      data: {
+        revisions: [],
+      },
+      meta: {
+        pagination: {
+          limit: 20,
+          offset: 0,
+          total: 0,
+        },
+      },
+    });
   });
 });

@@ -816,6 +816,75 @@ export async function listAllResources(
   };
 }
 
+export async function listResourceReviewQueue(
+  input: ResourcePaginationInput,
+  dependencies: ResourceServiceDependencies,
+) {
+  const where = {
+    status: "PENDING_REVIEW" as const,
+    resource: {
+      is: {
+        archived_at: null,
+      },
+    },
+  };
+
+  const [total, revisions] = await Promise.all([
+    dependencies.prisma.resourceRevision.count({
+      where,
+    }),
+    dependencies.prisma.resourceRevision.findMany({
+      where,
+      orderBy: [
+        {
+          submitted_at: {
+            sort: "asc",
+            nulls: "last",
+          },
+        },
+        {
+          id: "asc",
+        },
+      ],
+      skip: input.offset,
+      take: input.limit,
+      select: {
+        id: true,
+        resource_id: true,
+        revision_number: true,
+        title: true,
+        summary: true,
+        body_markdown: true,
+        external_url: true,
+        status: true,
+        submitted_at: true,
+        created_at: true,
+        updated_at: true,
+        category: {
+          select: {
+            id: true,
+            name: true,
+            slug: true,
+          },
+        },
+        author: {
+          select: {
+            id: true,
+            first_name: true,
+            last_name: true,
+            display_name: true,
+          },
+        },
+      },
+    }),
+  ]);
+
+  return {
+    revisions,
+    total,
+  };
+}
+
 export async function getResourceById(
   resourceId: string,
   context: ResourceReadContext,

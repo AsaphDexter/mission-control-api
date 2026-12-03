@@ -7,6 +7,7 @@ import {
   listAllResources,
   listOwnResources,
   listPublishedResources,
+  listResourceReviewQueue,
   submitResourceRevision,
   updateResourceRevision,
   type CreateResourceInput,
@@ -360,6 +361,61 @@ export async function resourceRoutes(app: FastifyInstance): Promise<void> {
         return reply.code(200).send({
           data: {
             resources: result.resources.map(serialiseResourceSummary),
+          },
+          meta: {
+            requestId: request.id,
+            pagination: {
+              ...pagination,
+              total: result.total,
+            },
+          },
+        });
+      } catch (error) {
+        return handleResourceError(error, request, reply);
+      }
+    },
+  );
+
+  app.get<{ Querystring: ListResourcesQuery }>(
+    "/api/v1/resources/review-queue",
+    {
+      preHandler: [app.authenticate, app.authorize("resources.review")],
+      schema: listResourcesSchema,
+      attachValidation: true,
+    },
+    async (request, reply) => {
+      if (request.validationError) {
+        return reply.code(400).send(validationErrorResponse(request.id));
+      }
+
+      try {
+        const pagination = getPagination(request.query);
+        const result = await listResourceReviewQueue(pagination, {
+          prisma: app.prisma,
+        });
+
+        return reply.code(200).send({
+          data: {
+            revisions: result.revisions.map((revision) => ({
+              id: revision.id,
+              resourceId: revision.resource_id,
+              revisionNumber: revision.revision_number,
+              title: revision.title,
+              summary: revision.summary,
+              bodyMarkdown: revision.body_markdown,
+              externalUrl: revision.external_url,
+              status: revision.status,
+              submittedAt: revision.submitted_at?.toISOString() ?? null,
+              createdAt: revision.created_at.toISOString(),
+              updatedAt: revision.updated_at.toISOString(),
+              category: revision.category,
+              author: {
+                id: revision.author.id,
+                firstName: revision.author.first_name,
+                lastName: revision.author.last_name,
+                displayName: revision.author.display_name,
+              },
+            })),
           },
           meta: {
             requestId: request.id,
