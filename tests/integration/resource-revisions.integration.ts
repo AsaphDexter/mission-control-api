@@ -6,6 +6,7 @@ import { getPrismaClient } from "../../src/lib/prisma.js";
 import {
   createResourceRevision,
   listResourceReviewQueue,
+  reviewResourceRevision,
   submitResourceRevision,
   updateResourceRevision,
 } from "../../src/modules/resources/resource.service.js";
@@ -35,6 +36,7 @@ const TEST_EMAIL = "resource-revisions-integration@mission-control.test";
 
 let userId: string;
 let otherOwnerId: string;
+let reviewerId: string;
 let categoryId: string;
 
 beforeAll(async () => {
@@ -84,6 +86,29 @@ beforeAll(async () => {
 
   otherOwnerId = otherOwner.id;
 
+  const reviewer = await prisma.user.upsert({
+    where: {
+      email: "resource-reviewer-integration@mission-control.test",
+    },
+    update: {
+      status: "ACTIVE",
+      email_verified_at: new Date(),
+    },
+    create: {
+      email: "resource-reviewer-integration@mission-control.test",
+      password_hash: "integration-test-only-password-hash",
+      first_name: "Resource",
+      last_name: "Reviewer",
+      status: "ACTIVE",
+      email_verified_at: new Date(),
+    },
+    select: {
+      id: true,
+    },
+  });
+
+  reviewerId = reviewer.id;
+
   const category = await prisma.resourceCategory.create({
     data: {
       name: "Revision Integration",
@@ -104,9 +129,13 @@ afterAll(async () => {
   await prisma.$disconnect();
 });
 
-function createContext(requestId: string, actorRoleSnapshot = "CONTRIBUTOR") {
+function createContext(
+  requestId: string,
+  actorRoleSnapshot = "CONTRIBUTOR",
+  actingUserId = userId,
+) {
   return {
-    userId,
+    userId: actingUserId,
     actorRoleSnapshot,
     requestId,
   };
@@ -562,6 +591,192 @@ describe("PostgreSQL resource revision management", () => {
     });
 
     expect(auditEvents).toBe(1);
+  });
+
+  it("persists an approval decision, review record and audit event together", async () => {
+    const { resource, revision } = await createPendingReviewFixture(
+      userId,
+      "Review Approval Integration",
+      new Date(),
+    );
+
+    const requestId = `revision-review-approve-${randomUUID()}`;
+    const feedback = "The content is technically accurate and ready for publication.";
+
+    const result = await reviewResourceRevision(
+      resource.id,
+      revision.id,
+      {
+        decision: "APPROVE",
+        feedback,
+      },
+      createContext(requestId, "ADMINISTRATOR", reviewerId),
+      {
+        prisma,
+      },
+    );
+
+    expect(result.revision.status).toBe("APPROVED");
+    expect(result.review.decision).toBe("APPROVE");
+    expect(result.review.feedback).toBe(feedback);
+    expect(result.review.reviewer_id).toBe(reviewerId);
+
+    const persistedRevision = await prisma.resourceRevision.findUnique({
+      where: {
+        id: revision.id,
+      },
+    });
+
+    expect(persistedRevision?.status).toBe("APPROVED");
+
+    const persistedReview = await prisma.resourceReview.findUnique({
+      where: {
+        id: result.review.id,
+      },
+    });
+
+    expect(persistedReview).not.toBeNull();
+    expect(persistedReview?.resource_revision_id).toBe(revision.id);
+    expect(persistedReview?.reviewer_id).toBe(reviewerId);
+    expect(persistedReview?.decision).toBe("APPROVE");
+    expect(persistedReview?.feedback).toBe(feedback);
+
+    const auditEvent = await prisma.auditLog.findFirst({
+      where: {
+        request_id: requestId,
+        entity_id: revision.id,
+        action: "RESOURCE_REVISION_REVIEWED",
+      },
+    });
+
+    expect(auditEvent).not.toBeNull();
+    expect(auditEvent?.actor_user_id).toBe(reviewerId);
+    expect(auditEvent?.entity_type).toBe("RESOURCE_REVISION");
+    expect(auditEvent?.after_data).toMatchObject({
+      status: "APPROVED",
+      decision: "APPROVE",
+      feedback,
+      reviewId: result.review.id,
+    });
+  });
+
+  it("rolls back the review decision and review record when audit insertion fails", async () => {
+    const { resource, revision } = await createPendingReviewFixture(
+      userId,
+      "Review Rollback Integration",
+      new Date(),
+    );
+
+    const requestId = `revision-review-rollback-${randomUUID()}`;
+
+    await expect(
+      reviewResourceRevision(
+        resource.id,
+        revision.id,
+        {
+          decision: "APPROVE",
+          feedback: "This approval must be rolled back.",
+        },
+        createContext(requestId, "X".repeat(51), reviewerId),
+        {
+          prisma,
+        },
+      ),
+    ).rejects.toBeDefined();
+
+    const persistedRevision = await prisma.resourceRevision.findUnique({
+      where: {
+        id: revision.id,
+      },
+    });
+
+    expect(persistedRevision?.status).toBe("PENDING_REVIEW");
+
+    const reviewCount = await prisma.resourceReview.count({
+      where: {
+        resource_revision_id: revision.id,
+      },
+    });
+
+    expect(reviewCount).toBe(0);
+
+    const auditCount = await prisma.auditLog.count({
+      where: {
+        request_id: requestId,
+      },
+    });
+
+    expect(auditCount).toBe(0);
+  });
+
+  it("allows only one concurrent review decision for the same pending revision", async () => {
+    const { resource, revision } = await createPendingReviewFixture(
+      userId,
+      "Concurrent Review Integration",
+      new Date(),
+    );
+
+    const attempts = await Promise.allSettled([
+      reviewResourceRevision(
+        resource.id,
+        revision.id,
+        {
+          decision: "APPROVE",
+          feedback: "Approved by the first concurrent reviewer.",
+        },
+        createContext(`review-concurrent-a-${randomUUID()}`, "ADMINISTRATOR", reviewerId),
+        {
+          prisma,
+        },
+      ),
+      reviewResourceRevision(
+        resource.id,
+        revision.id,
+        {
+          decision: "REQUEST_CHANGES",
+          feedback: "Changes required by the second concurrent reviewer.",
+        },
+        createContext(`review-concurrent-b-${randomUUID()}`, "ADMINISTRATOR", reviewerId),
+        {
+          prisma,
+        },
+      ),
+    ]);
+
+    const successful = attempts.filter((attempt) => attempt.status === "fulfilled");
+    const failed = attempts.filter((attempt) => attempt.status === "rejected");
+
+    expect(successful).toHaveLength(1);
+    expect(failed).toHaveLength(1);
+
+    if (failed[0]?.status === "rejected") {
+      expect(failed[0].reason).toBeInstanceOf(ResourceRevisionConflictError);
+    }
+
+    const persistedRevision = await prisma.resourceRevision.findUnique({
+      where: {
+        id: revision.id,
+      },
+    });
+
+    expect(["APPROVED", "CHANGES_REQUESTED"]).toContain(persistedRevision?.status);
+
+    const reviewCount = await prisma.resourceReview.count({
+      where: {
+        resource_revision_id: revision.id,
+      },
+    });
+
+    expect(reviewCount).toBe(1);
+
+    const auditCount = await prisma.auditLog.count({
+      where: {
+        entity_id: revision.id,
+        action: "RESOURCE_REVISION_REVIEWED",
+      },
+    });
+
+    expect(auditCount).toBe(1);
   });
 
   it("prevents published revision content from being modified", async () => {

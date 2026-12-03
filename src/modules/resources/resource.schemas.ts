@@ -144,3 +144,35 @@ export const submitResourceRevisionSchema = {
     },
   },
 } as const;
+
+export const reviewResourceRevisionSchema = {
+  params: {
+    type: "object",
+    additionalProperties: false,
+    required: ["id", "revisionId"],
+    properties: {
+      id: {
+        type: "string",
+        pattern: UUID_PATTERN,
+      },
+      revisionId: {
+        type: "string",
+        pattern: UUID_PATTERN,
+      },
+    },
+  },
+  body: {
+    type: "object",
+    additionalProperties: false,
+    required: ["decision"],
+    properties: {
+      decision: {
+        type: "string",
+        enum: ["APPROVE", "REQUEST_CHANGES"],
+      },
+      feedback: {
+        type: "string",
+      },
+    },
+  },
+} as const;

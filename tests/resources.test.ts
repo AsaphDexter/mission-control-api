@@ -29,6 +29,7 @@ const findActiveCategory = vi.fn();
 const createResourceRecord = vi.fn();
 const createRevisionRecord = vi.fn();
 const createAuditRecord = vi.fn();
+const createResourceReviewRecord = vi.fn();
 const findResourceForUpdate = vi.fn();
 const findRevisionForUpdate = vi.fn();
 const updateRevisionRecords = vi.fn();
@@ -52,6 +53,9 @@ const transactionClient = {
     updateMany: updateRevisionRecords,
     findUnique: findUpdatedRevision,
     aggregate: aggregateRevisionNumbers,
+  },
+  resourceReview: {
+    create: createResourceReviewRecord,
   },
   auditLog: {
     create: createAuditRecord,
@@ -201,6 +205,12 @@ describe("Resource HTTP routes", () => {
     createAuditRecord.mockReset().mockResolvedValue({
       id: "audit-001",
     });
+    createResourceReviewRecord.mockReset().mockResolvedValue({
+      id: "resource-review-001",
+      decision: "APPROVE",
+      feedback: null,
+      created_at: CREATED_AT,
+    });
 
     findResourceForUpdate.mockReset().mockResolvedValue(RESOURCE);
 
@@ -249,6 +259,19 @@ describe("Resource HTTP routes", () => {
         },
       })),
     );
+  }
+
+  function configurePendingReview(): void {
+    findRevisionForUpdate.mockResolvedValue({
+      ...REVISION,
+      created_by: "be1c9c0a-3d24-4a77-a1b3-123456789abc",
+      status: "PENDING_REVIEW",
+      submitted_at: CREATED_AT,
+      resource: {
+        created_by: "ce1c9c0a-3d24-4a77-a1b3-123456789abc",
+        archived_at: null,
+      },
+    });
   }
 
   function expectError(
@@ -1629,4 +1652,232 @@ describe("Resource HTTP routes", () => {
       },
     });
   });
+
+  it("allows an authorised administrator to approve a pending revision", async () => {
+    findUser.mockResolvedValue(activeUser("ADMINISTRATOR"));
+    grantPermissions("resources.review");
+    configurePendingReview();
+
+    findUpdatedRevision.mockResolvedValue({
+      ...REVISION,
+      created_by: "be1c9c0a-3d24-4a77-a1b3-123456789abc",
+      status: "APPROVED",
+      submitted_at: CREATED_AT,
+    });
+
+    createResourceReviewRecord.mockResolvedValue({
+      id: "resource-review-001",
+      decision: "APPROVE",
+      feedback: "Content is accurate.",
+      created_at: CREATED_AT,
+    });
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/v1/resources/${RESOURCE_ID}/revisions/${REVISION_ID}/review`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+      payload: {
+        decision: "APPROVE",
+        feedback: "Content is accurate.",
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({
+      data: {
+        revision: {
+          id: REVISION_ID,
+          resourceId: RESOURCE_ID,
+          status: "APPROVED",
+          submittedAt: CREATED_AT.toISOString(),
+        },
+        review: {
+          id: "resource-review-001",
+          decision: "APPROVE",
+          feedback: "Content is accurate.",
+          createdAt: CREATED_AT.toISOString(),
+        },
+      },
+      meta: {
+        requestId: expect.any(String),
+      },
+    });
+
+    expect(updateRevisionRecords).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          status: "PENDING_REVIEW",
+        }),
+        data: {
+          status: "APPROVED",
+        },
+      }),
+    );
+
+    expect(createResourceReviewRecord).toHaveBeenCalledWith({
+      data: {
+        resource_revision_id: REVISION_ID,
+        reviewer_id: TEST_USER_ID,
+        decision: "APPROVE",
+        feedback: "Content is accurate.",
+      },
+    });
+
+    expect(createAuditRecord).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          action: "RESOURCE_REVISION_REVIEWED",
+          entity_type: "RESOURCE_REVISION",
+          entity_id: REVISION_ID,
+        }),
+      }),
+    );
+  });
+
+  it("allows an authorised administrator to request changes with feedback", async () => {
+    findUser.mockResolvedValue(activeUser("ADMINISTRATOR"));
+    grantPermissions("resources.review");
+    configurePendingReview();
+
+    findUpdatedRevision.mockResolvedValue({
+      ...REVISION,
+      created_by: "be1c9c0a-3d24-4a77-a1b3-123456789abc",
+      status: "CHANGES_REQUESTED",
+      submitted_at: CREATED_AT,
+    });
+
+    createResourceReviewRecord.mockResolvedValue({
+      id: "resource-review-002",
+      decision: "REQUEST_CHANGES",
+      feedback: "Please clarify the API authentication examples.",
+      created_at: CREATED_AT,
+    });
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/v1/resources/${RESOURCE_ID}/revisions/${REVISION_ID}/review`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+      payload: {
+        decision: "REQUEST_CHANGES",
+        feedback: "  Please clarify the API authentication examples.  ",
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({
+      data: {
+        revision: {
+          id: REVISION_ID,
+          status: "CHANGES_REQUESTED",
+        },
+        review: {
+          id: "resource-review-002",
+          decision: "REQUEST_CHANGES",
+          feedback: "Please clarify the API authentication examples.",
+        },
+      },
+    });
+
+    expect(updateRevisionRecords).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: {
+          status: "CHANGES_REQUESTED",
+        },
+      }),
+    );
+
+    expect(createResourceReviewRecord).toHaveBeenCalledWith({
+      data: {
+        resource_revision_id: REVISION_ID,
+        reviewer_id: TEST_USER_ID,
+        decision: "REQUEST_CHANGES",
+        feedback: "Please clarify the API authentication examples.",
+      },
+    });
+  });
+
+  it("rejects a change request with whitespace-only feedback", async () => {
+    findUser.mockResolvedValue(activeUser("ADMINISTRATOR"));
+    grantPermissions("resources.review");
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/v1/resources/${RESOURCE_ID}/revisions/${REVISION_ID}/review`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+      payload: {
+        decision: "REQUEST_CHANGES",
+        feedback: "   ",
+      },
+    });
+
+    expectError(response, 400, "VALIDATION_ERROR");
+    expect(findRevisionForUpdate).not.toHaveBeenCalled();
+    expect(updateRevisionRecords).not.toHaveBeenCalled();
+    expect(createResourceReviewRecord).not.toHaveBeenCalled();
+  });
+
+  it("rejects unauthenticated access to the review decision endpoint", async () => {
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/v1/resources/${RESOURCE_ID}/revisions/${REVISION_ID}/review`,
+      payload: {
+        decision: "APPROVE",
+      },
+    });
+
+    expect(response.statusCode).toBe(401);
+    expect(runTransaction).not.toHaveBeenCalled();
+  });
+
+  it("rejects users without resources.review permission from reviewing revisions", async () => {
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/v1/resources/${RESOURCE_ID}/revisions/${REVISION_ID}/review`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+      payload: {
+        decision: "APPROVE",
+      },
+    });
+
+    expectError(response, 403, "FORBIDDEN");
+    expect(runTransaction).not.toHaveBeenCalled();
+  });
+
+  it("rejects unsupported review decisions", async () => {
+    findUser.mockResolvedValue(activeUser("ADMINISTRATOR"));
+    grantPermissions("resources.review");
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/v1/resources/${RESOURCE_ID}/revisions/${REVISION_ID}/review`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+      payload: {
+        decision: "REJECT",
+      },
+    });
+
+    expectError(response, 400, "VALIDATION_ERROR");
+    expect(runTransaction).not.toHaveBeenCalled();
+  });
+
 });

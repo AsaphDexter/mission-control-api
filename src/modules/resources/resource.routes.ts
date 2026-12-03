@@ -8,10 +8,12 @@ import {
   listOwnResources,
   listPublishedResources,
   listResourceReviewQueue,
+  reviewResourceRevision,
   submitResourceRevision,
   updateResourceRevision,
   type CreateResourceInput,
   type ResourcePaginationInput,
+  type ReviewResourceRevisionInput,
   type UpdateResourceRevisionInput,
 } from "./resource.service.js";
 import { userHasPermissions } from "../authorization/authorization.service.js";
@@ -27,6 +29,7 @@ import {
   createResourceSchema,
   listResourcesSchema,
   resourceIdSchema,
+  reviewResourceRevisionSchema,
   submitResourceRevisionSchema,
   updateResourceRevisionSchema,
 } from "./resource.schemas.js";
@@ -59,6 +62,11 @@ interface UpdateResourceRevisionBody {
   summary?: string;
   bodyMarkdown?: string;
   externalUrl?: string | null;
+}
+
+interface ReviewResourceRevisionBody {
+  decision: "APPROVE" | "REQUEST_CHANGES";
+  feedback?: string;
 }
 
 interface ResourceSummaryRecord {
@@ -639,6 +647,89 @@ export async function resourceRoutes(app: FastifyInstance): Promise<void> {
               submittedAt: revision.submitted_at?.toISOString() ?? null,
               createdAt: revision.created_at.toISOString(),
               updatedAt: revision.updated_at.toISOString(),
+            },
+          },
+          meta: {
+            requestId: request.id,
+          },
+        });
+      } catch (error) {
+        return handleResourceError(error, request, reply);
+      }
+    },
+  );
+
+  app.post<{
+    Params: ResourceRevisionParams;
+    Body: ReviewResourceRevisionBody;
+  }>(
+    "/api/v1/resources/:id/revisions/:revisionId/review",
+    {
+      preHandler: [app.authenticate, app.authorize("resources.review")],
+      schema: reviewResourceRevisionSchema,
+      attachValidation: true,
+    },
+    async (request, reply) => {
+      if (request.validationError) {
+        return reply.code(400).send(validationErrorResponse(request.id));
+      }
+
+      const user = request.authenticatedUser;
+
+      if (!user) {
+        return reply
+          .code(401)
+          .send(
+            errorResponse(
+              request.id,
+              "UNAUTHENTICATED",
+              "A valid authenticated session is required.",
+            ),
+          );
+      }
+
+      try {
+        const actorRoleSnapshot = user.roles.includes("ADMINISTRATOR")
+          ? "ADMINISTRATOR"
+          : user.roles.includes("CONTRIBUTOR")
+            ? "CONTRIBUTOR"
+            : null;
+
+        const result = await reviewResourceRevision(
+          request.params.id,
+          request.params.revisionId,
+          request.body as ReviewResourceRevisionInput,
+          {
+            userId: user.id,
+            actorRoleSnapshot,
+            requestId: request.id,
+          },
+          {
+            prisma: app.prisma,
+          },
+        );
+
+        return reply.code(200).send({
+          data: {
+            revision: {
+              id: result.revision.id,
+              resourceId: result.revision.resource_id,
+              revisionNumber: result.revision.revision_number,
+              category: result.revision.category,
+              title: result.revision.title,
+              summary: result.revision.summary,
+              bodyMarkdown: result.revision.body_markdown,
+              externalUrl: result.revision.external_url,
+              status: result.revision.status,
+              submittedAt: result.revision.submitted_at?.toISOString() ?? null,
+              createdAt: result.revision.created_at.toISOString(),
+              updatedAt: result.revision.updated_at.toISOString(),
+            },
+            review: {
+              id: result.review.id,
+              decision: result.review.decision,
+              feedback: result.review.feedback,
+              createdAt: result.review.created_at.toISOString(),
             },
           },
           meta: {
