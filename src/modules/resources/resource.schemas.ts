@@ -176,3 +176,21 @@ export const reviewResourceRevisionSchema = {
     },
   },
 } as const;
+
+export const publishResourceRevisionSchema = {
+  params: {
+    type: "object",
+    additionalProperties: false,
+    required: ["id", "revisionId"],
+    properties: {
+      id: {
+        type: "string",
+        pattern: UUID_PATTERN,
+      },
+      revisionId: {
+        type: "string",
+        pattern: UUID_PATTERN,
+      },
+    },
+  },
+} as const;

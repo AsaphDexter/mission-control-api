@@ -795,6 +795,179 @@ export async function reviewResourceRevision(
   });
 }
 
+export async function publishResourceRevision(
+  resourceId: string,
+  revisionId: string,
+  context: CreateResourceContext,
+  dependencies: ResourceServiceDependencies,
+) {
+  return dependencies.prisma.$transaction(async (transaction) => {
+    const resource = await transaction.resource.findUnique({
+      where: {
+        id: resourceId,
+      },
+      select: {
+        id: true,
+        archived_at: true,
+      },
+    });
+
+    if (!resource) {
+      throw new ResourceRevisionNotFoundError();
+    }
+
+    if (resource.archived_at !== null) {
+      throw new ResourceRevisionConflictError("An archived resource cannot be published.");
+    }
+
+    const revision = await transaction.resourceRevision.findFirst({
+      where: {
+        id: revisionId,
+        resource_id: resourceId,
+      },
+      select: {
+        id: true,
+        resource_id: true,
+        revision_number: true,
+        category_id: true,
+        title: true,
+        summary: true,
+        body_markdown: true,
+        external_url: true,
+        status: true,
+        submitted_at: true,
+        published_at: true,
+      },
+    });
+
+    if (!revision) {
+      throw new ResourceRevisionNotFoundError();
+    }
+
+    if (revision.status !== "APPROVED" || revision.published_at !== null) {
+      throw new ResourceRevisionConflictError(
+        "Only approved, unpublished revisions can be published.",
+      );
+    }
+
+    const previousPublishedRevision = await transaction.resourceRevision.findFirst({
+      where: {
+        resource_id: resourceId,
+        status: "PUBLISHED",
+      },
+      select: {
+        id: true,
+        revision_number: true,
+        published_at: true,
+      },
+    });
+
+    // Retire the existing publication before publishing its replacement.
+    // Its original published_at timestamp is deliberately preserved.
+    if (previousPublishedRevision) {
+      const supersedeResult = await transaction.resourceRevision.updateMany({
+        where: {
+          id: previousPublishedRevision.id,
+          resource_id: resourceId,
+          status: "PUBLISHED",
+          published_at: previousPublishedRevision.published_at,
+        },
+        data: {
+          status: "SUPERSEDED",
+        },
+      });
+
+      if (supersedeResult.count !== 1) {
+        throw new ResourceRevisionConflictError(
+          "The currently published revision changed during publication. Reload the resource and try again.",
+        );
+      }
+    }
+
+    const publishedAt = new Date();
+
+    // Compare-and-swap prevents concurrent publication of the same revision.
+    const publishResult = await transaction.resourceRevision.updateMany({
+      where: {
+        id: revision.id,
+        resource_id: resourceId,
+        revision_number: revision.revision_number,
+        category_id: revision.category_id,
+        title: revision.title,
+        summary: revision.summary,
+        body_markdown: revision.body_markdown,
+        external_url: revision.external_url,
+        status: "APPROVED",
+        submitted_at: revision.submitted_at,
+        published_at: null,
+      },
+      data: {
+        status: "PUBLISHED",
+        published_at: publishedAt,
+      },
+    });
+
+    if (publishResult.count !== 1) {
+      throw new ResourceRevisionConflictError(
+        "The approved revision changed before it could be published. Reload it and try again.",
+      );
+    }
+
+    const publishedRevision = await transaction.resourceRevision.findUnique({
+      where: {
+        id: revision.id,
+      },
+      include: {
+        category: {
+          select: {
+            id: true,
+            name: true,
+            slug: true,
+          },
+        },
+      },
+    });
+
+    if (!publishedRevision) {
+      throw new ResourceRevisionNotFoundError();
+    }
+
+    await transaction.auditLog.create({
+      data: {
+        actor_user_id: context.userId,
+        actor_role_snapshot: context.actorRoleSnapshot,
+        action: "RESOURCE_REVISION_PUBLISHED",
+        entity_type: "RESOURCE_REVISION",
+        entity_id: revision.id,
+        request_id: context.requestId,
+        before_data: {
+          revisionNumber: revision.revision_number,
+          status: revision.status,
+          submittedAt: revision.submitted_at?.toISOString() ?? null,
+          publishedAt: null,
+          previousPublishedRevisionId: previousPublishedRevision?.id ?? null,
+        },
+        after_data: {
+          revisionNumber: publishedRevision.revision_number,
+          status: publishedRevision.status,
+          publishedAt: publishedRevision.published_at?.toISOString() ?? null,
+          supersededRevisionId: previousPublishedRevision?.id ?? null,
+        },
+      },
+    });
+
+    return {
+      revision: publishedRevision,
+      supersededRevision: previousPublishedRevision
+        ? {
+            ...previousPublishedRevision,
+            status: "SUPERSEDED" as const,
+          }
+        : null,
+    };
+  });
+}
+
 export interface ResourcePaginationInput {
   limit: number;
   offset: number;

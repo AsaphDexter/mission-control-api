@@ -16,6 +16,7 @@ import {
   listOwnResources,
   listPublishedResources,
   listResourceReviewQueue,
+  publishResourceRevision,
   reviewResourceRevision,
   submitResourceRevision,
   updateResourceRevision,
@@ -1973,6 +1974,320 @@ describe("Resource revision review service", () => {
 
     expect(mocks.updateRevisionRecords).toHaveBeenCalledOnce();
     expect(mocks.createResourceReviewRecord).toHaveBeenCalledOnce();
+    expect(mocks.createAuditRecord).toHaveBeenCalledOnce();
+  });
+});
+
+describe("Resource revision publication service", () => {
+  const publisherContext = {
+    ...CONTEXT,
+    userId: "de1c9c0a-3d24-4a77-a1b3-123456789abc",
+    actorRoleSnapshot: "ADMINISTRATOR",
+  };
+
+  const approvedRevision = {
+    ...REVISION,
+    status: "APPROVED",
+    submitted_at: CREATED_AT,
+    published_at: null,
+  };
+
+  it("publishes an approved revision when no previous publication exists", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+    const publishedAt = new Date("2026-12-04T10:00:00.000Z");
+
+    const publishedRevision = {
+      ...approvedRevision,
+      status: "PUBLISHED",
+      published_at: publishedAt,
+    };
+
+    mocks.findRevisionForUpdate.mockResolvedValueOnce(approvedRevision).mockResolvedValueOnce(null);
+
+    mocks.findUpdatedRevision.mockResolvedValue(publishedRevision);
+
+    const result = await publishResourceRevision(
+      RESOURCE_ID,
+      REVISION.id,
+      publisherContext,
+      dependencies,
+    );
+
+    expect(result.revision).toEqual(publishedRevision);
+    expect(result.revision.status).toBe("PUBLISHED");
+    expect(result.revision.published_at).toBe(publishedAt);
+    expect(result.supersededRevision).toBeNull();
+
+    expect(mocks.findResourceForUpdate).toHaveBeenCalledOnce();
+    expect(mocks.findRevisionForUpdate).toHaveBeenCalledTimes(2);
+
+    expect(mocks.updateRevisionRecords).toHaveBeenCalledOnce();
+    expect(mocks.updateRevisionRecords).toHaveBeenCalledWith({
+      where: expect.objectContaining({
+        id: REVISION.id,
+        resource_id: RESOURCE_ID,
+        status: "APPROVED",
+        published_at: null,
+      }),
+      data: {
+        status: "PUBLISHED",
+        published_at: expect.any(Date),
+      },
+    });
+
+    expect(mocks.createAuditRecord).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        actor_user_id: publisherContext.userId,
+        actor_role_snapshot: "ADMINISTRATOR",
+        action: "RESOURCE_REVISION_PUBLISHED",
+        entity_type: "RESOURCE_REVISION",
+        entity_id: REVISION.id,
+        request_id: CONTEXT.requestId,
+        before_data: expect.objectContaining({
+          status: "APPROVED",
+          previousPublishedRevisionId: null,
+        }),
+        after_data: expect.objectContaining({
+          status: "PUBLISHED",
+          supersededRevisionId: null,
+        }),
+      }),
+    });
+  });
+
+  it("supersedes the previous publication before publishing its replacement", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    const publishedAt = new Date("2026-12-04T11:00:00.000Z");
+
+    const newlyPublishedRevision = {
+      ...approvedRevision,
+      status: "PUBLISHED",
+      published_at: publishedAt,
+    };
+
+    mocks.findRevisionForUpdate.mockResolvedValueOnce(approvedRevision).mockResolvedValueOnce({
+      id: PUBLISHED_REVISION.id,
+      revision_number: PUBLISHED_REVISION.revision_number,
+      published_at: PUBLISHED_REVISION.published_at,
+    });
+
+    mocks.findUpdatedRevision.mockResolvedValue(newlyPublishedRevision);
+
+    const result = await publishResourceRevision(
+      RESOURCE_ID,
+      REVISION.id,
+      publisherContext,
+      dependencies,
+    );
+
+    expect(result.revision).toEqual(newlyPublishedRevision);
+
+    expect(result.supersededRevision).toEqual({
+      id: PUBLISHED_REVISION.id,
+      revision_number: PUBLISHED_REVISION.revision_number,
+      published_at: PUBLISHED_REVISION.published_at,
+      status: "SUPERSEDED",
+    });
+
+    expect(mocks.updateRevisionRecords).toHaveBeenCalledTimes(2);
+
+    expect(mocks.updateRevisionRecords).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({
+        where: expect.objectContaining({
+          id: PUBLISHED_REVISION.id,
+          status: "PUBLISHED",
+          published_at: CREATED_AT,
+        }),
+        data: {
+          status: "SUPERSEDED",
+        },
+      }),
+    );
+
+    expect(mocks.updateRevisionRecords).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({
+        where: expect.objectContaining({
+          id: REVISION.id,
+          status: "APPROVED",
+          published_at: null,
+        }),
+        data: {
+          status: "PUBLISHED",
+          published_at: expect.any(Date),
+        },
+      }),
+    );
+
+    expect(mocks.createAuditRecord).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        action: "RESOURCE_REVISION_PUBLISHED",
+        entity_id: REVISION.id,
+        after_data: expect.objectContaining({
+          status: "PUBLISHED",
+          supersededRevisionId: PUBLISHED_REVISION.id,
+        }),
+      }),
+    });
+  });
+
+  it.each([
+    "DRAFT",
+    "PENDING_REVIEW",
+    "CHANGES_REQUESTED",
+    "PUBLISHED",
+    "REJECTED",
+    "SUPERSEDED",
+    "ARCHIVED",
+  ])("rejects publication when the revision status is %s", async (status) => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    mocks.findRevisionForUpdate.mockResolvedValue({
+      ...approvedRevision,
+      status,
+    });
+
+    await expect(
+      publishResourceRevision(RESOURCE_ID, REVISION.id, publisherContext, dependencies),
+    ).rejects.toBeInstanceOf(ResourceRevisionConflictError);
+
+    expect(mocks.updateRevisionRecords).not.toHaveBeenCalled();
+    expect(mocks.createAuditRecord).not.toHaveBeenCalled();
+  });
+
+  it("rejects an approved revision that already has a publication timestamp", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    mocks.findRevisionForUpdate.mockResolvedValue({
+      ...approvedRevision,
+      published_at: CREATED_AT,
+    });
+
+    await expect(
+      publishResourceRevision(RESOURCE_ID, REVISION.id, publisherContext, dependencies),
+    ).rejects.toBeInstanceOf(ResourceRevisionConflictError);
+
+    expect(mocks.updateRevisionRecords).not.toHaveBeenCalled();
+    expect(mocks.createAuditRecord).not.toHaveBeenCalled();
+  });
+
+  it("rejects publication for an archived resource", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    mocks.findResourceForUpdate.mockResolvedValue({
+      ...RESOURCE,
+      archived_at: CREATED_AT,
+    });
+
+    await expect(
+      publishResourceRevision(RESOURCE_ID, REVISION.id, publisherContext, dependencies),
+    ).rejects.toBeInstanceOf(ResourceRevisionConflictError);
+
+    expect(mocks.findRevisionForUpdate).not.toHaveBeenCalled();
+    expect(mocks.updateRevisionRecords).not.toHaveBeenCalled();
+  });
+
+  it("returns not found when the resource does not exist", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    mocks.findResourceForUpdate.mockResolvedValue(null);
+
+    await expect(
+      publishResourceRevision(RESOURCE_ID, REVISION.id, publisherContext, dependencies),
+    ).rejects.toBeInstanceOf(ResourceRevisionNotFoundError);
+
+    expect(mocks.findRevisionForUpdate).not.toHaveBeenCalled();
+  });
+
+  it("returns not found when the revision does not belong to the resource", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    mocks.findRevisionForUpdate.mockResolvedValue(null);
+
+    await expect(
+      publishResourceRevision(RESOURCE_ID, REVISION.id, publisherContext, dependencies),
+    ).rejects.toBeInstanceOf(ResourceRevisionNotFoundError);
+
+    expect(mocks.updateRevisionRecords).not.toHaveBeenCalled();
+    expect(mocks.createAuditRecord).not.toHaveBeenCalled();
+  });
+
+  it("rejects publication when the conditional update detects a stale revision", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    mocks.findRevisionForUpdate.mockResolvedValueOnce(approvedRevision).mockResolvedValueOnce(null);
+
+    mocks.updateRevisionRecords.mockResolvedValue({
+      count: 0,
+    });
+
+    await expect(
+      publishResourceRevision(RESOURCE_ID, REVISION.id, publisherContext, dependencies),
+    ).rejects.toBeInstanceOf(ResourceRevisionConflictError);
+
+    expect(mocks.updateRevisionRecords).toHaveBeenCalledOnce();
+    expect(mocks.findUpdatedRevision).not.toHaveBeenCalled();
+    expect(mocks.createAuditRecord).not.toHaveBeenCalled();
+  });
+
+  it("does not publish the replacement when superseding the previous publication fails", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    mocks.findRevisionForUpdate
+      .mockResolvedValueOnce(approvedRevision)
+      .mockResolvedValueOnce(PUBLISHED_REVISION);
+
+    mocks.updateRevisionRecords.mockResolvedValue({
+      count: 0,
+    });
+
+    await expect(
+      publishResourceRevision(RESOURCE_ID, REVISION.id, publisherContext, dependencies),
+    ).rejects.toBeInstanceOf(ResourceRevisionConflictError);
+
+    expect(mocks.updateRevisionRecords).toHaveBeenCalledOnce();
+    expect(mocks.findUpdatedRevision).not.toHaveBeenCalled();
+    expect(mocks.createAuditRecord).not.toHaveBeenCalled();
+  });
+
+  it("returns not found when the published revision cannot be retrieved", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    mocks.findRevisionForUpdate.mockResolvedValueOnce(approvedRevision).mockResolvedValueOnce(null);
+
+    mocks.findUpdatedRevision.mockResolvedValue(null);
+
+    await expect(
+      publishResourceRevision(RESOURCE_ID, REVISION.id, publisherContext, dependencies),
+    ).rejects.toBeInstanceOf(ResourceRevisionNotFoundError);
+
+    expect(mocks.updateRevisionRecords).toHaveBeenCalledOnce();
+    expect(mocks.createAuditRecord).not.toHaveBeenCalled();
+  });
+
+  it("propagates an audit-log failure during publication", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+    const auditError = new Error("Resource publication audit failed");
+
+    mocks.findRevisionForUpdate
+      .mockResolvedValueOnce(approvedRevision)
+      .mockResolvedValueOnce(PUBLISHED_REVISION);
+
+    mocks.findUpdatedRevision.mockResolvedValue({
+      ...approvedRevision,
+      status: "PUBLISHED",
+      published_at: CREATED_AT,
+    });
+
+    mocks.createAuditRecord.mockRejectedValue(auditError);
+
+    await expect(
+      publishResourceRevision(RESOURCE_ID, REVISION.id, publisherContext, dependencies),
+    ).rejects.toBe(auditError);
+
+    expect(mocks.updateRevisionRecords).toHaveBeenCalledTimes(2);
     expect(mocks.createAuditRecord).toHaveBeenCalledOnce();
   });
 });

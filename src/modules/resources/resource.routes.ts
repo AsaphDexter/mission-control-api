@@ -8,6 +8,7 @@ import {
   listOwnResources,
   listPublishedResources,
   listResourceReviewQueue,
+  publishResourceRevision,
   reviewResourceRevision,
   submitResourceRevision,
   updateResourceRevision,
@@ -28,6 +29,7 @@ import {
   createResourceRevisionSchema,
   createResourceSchema,
   listResourcesSchema,
+  publishResourceRevisionSchema,
   resourceIdSchema,
   reviewResourceRevisionSchema,
   submitResourceRevisionSchema,
@@ -731,6 +733,88 @@ export async function resourceRoutes(app: FastifyInstance): Promise<void> {
               feedback: result.review.feedback,
               createdAt: result.review.created_at.toISOString(),
             },
+          },
+          meta: {
+            requestId: request.id,
+          },
+        });
+      } catch (error) {
+        return handleResourceError(error, request, reply);
+      }
+    },
+  );
+
+  app.post<{ Params: ResourceRevisionParams }>(
+    "/api/v1/resources/:id/revisions/:revisionId/publish",
+    {
+      preHandler: [app.authenticate, app.authorize("resources.publish")],
+      schema: publishResourceRevisionSchema,
+      attachValidation: true,
+    },
+    async (request, reply) => {
+      if (request.validationError) {
+        return reply.code(400).send(validationErrorResponse(request.id));
+      }
+
+      const user = request.authenticatedUser;
+
+      if (!user) {
+        return reply
+          .code(401)
+          .send(
+            errorResponse(
+              request.id,
+              "UNAUTHENTICATED",
+              "A valid authenticated session is required.",
+            ),
+          );
+      }
+
+      try {
+        const actorRoleSnapshot = user.roles.includes("ADMINISTRATOR")
+          ? "ADMINISTRATOR"
+          : user.roles.includes("CONTRIBUTOR")
+            ? "CONTRIBUTOR"
+            : null;
+
+        const result = await publishResourceRevision(
+          request.params.id,
+          request.params.revisionId,
+          {
+            userId: user.id,
+            actorRoleSnapshot,
+            requestId: request.id,
+          },
+          {
+            prisma: app.prisma,
+          },
+        );
+
+        return reply.code(200).send({
+          data: {
+            revision: {
+              id: result.revision.id,
+              resourceId: result.revision.resource_id,
+              revisionNumber: result.revision.revision_number,
+              category: result.revision.category,
+              title: result.revision.title,
+              summary: result.revision.summary,
+              bodyMarkdown: result.revision.body_markdown,
+              externalUrl: result.revision.external_url,
+              status: result.revision.status,
+              submittedAt: result.revision.submitted_at?.toISOString() ?? null,
+              publishedAt: result.revision.published_at?.toISOString() ?? null,
+              createdAt: result.revision.created_at.toISOString(),
+              updatedAt: result.revision.updated_at.toISOString(),
+            },
+            supersededRevision: result.supersededRevision
+              ? {
+                  id: result.supersededRevision.id,
+                  revisionNumber: result.supersededRevision.revision_number,
+                  status: result.supersededRevision.status,
+                  publishedAt: result.supersededRevision.published_at?.toISOString() ?? null,
+                }
+              : null,
           },
           meta: {
             requestId: request.id,

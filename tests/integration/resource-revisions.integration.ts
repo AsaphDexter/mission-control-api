@@ -6,6 +6,7 @@ import { getPrismaClient } from "../../src/lib/prisma.js";
 import {
   createResourceRevision,
   listResourceReviewQueue,
+  publishResourceRevision,
   reviewResourceRevision,
   submitResourceRevision,
   updateResourceRevision,
@@ -222,6 +223,55 @@ async function createPendingReviewFixture(
   return {
     resource,
     revision,
+  };
+}
+
+async function createApprovedRevisionFixture(withExistingPublished = false) {
+  const resource = await prisma.resource.create({
+    data: {
+      created_by: userId,
+    },
+    select: {
+      id: true,
+    },
+  });
+
+  const previousPublishedRevision = withExistingPublished
+    ? await prisma.resourceRevision.create({
+        data: {
+          resource_id: resource.id,
+          revision_number: 1,
+          category_id: categoryId,
+          title: "Previous Published Integration Resource",
+          summary: "Previous published resource summary.",
+          body_markdown: "# Previous Published Resource\n\nOriginal content.",
+          external_url: null,
+          status: "PUBLISHED",
+          created_by: userId,
+          published_at: new Date(),
+        },
+      })
+    : null;
+
+  const revision = await prisma.resourceRevision.create({
+    data: {
+      resource_id: resource.id,
+      revision_number: previousPublishedRevision ? 2 : 1,
+      category_id: categoryId,
+      title: "Approved Integration Resource",
+      summary: "Approved resource summary.",
+      body_markdown: "# Approved Resource\n\nApproved content.",
+      external_url: null,
+      status: "APPROVED",
+      created_by: userId,
+      submitted_at: new Date(),
+    },
+  });
+
+  return {
+    resource,
+    revision,
+    previousPublishedRevision,
   };
 }
 
@@ -925,5 +975,229 @@ describe("PostgreSQL resource revision management", () => {
 
     expect(returnedRevisionIds).not.toContain(archivedSubmission.revision.id);
     expect(returnedRevisionIds).not.toContain(draftRevision.id);
+  });
+
+  it("publishes an approved revision and persists its audit event", async () => {
+    const { resource, revision } = await createApprovedRevisionFixture();
+    const requestId = `revision-publish-${randomUUID()}`;
+
+    const result = await publishResourceRevision(
+      resource.id,
+      revision.id,
+      createContext(requestId, "ADMINISTRATOR", reviewerId),
+      {
+        prisma,
+      },
+    );
+
+    expect(result.revision.status).toBe("PUBLISHED");
+    expect(result.revision.published_at).toBeInstanceOf(Date);
+    expect(result.supersededRevision).toBeNull();
+
+    const persistedRevision = await prisma.resourceRevision.findUnique({
+      where: {
+        id: revision.id,
+      },
+    });
+
+    expect(persistedRevision?.status).toBe("PUBLISHED");
+    expect(persistedRevision?.published_at).toBeInstanceOf(Date);
+
+    const auditEvent = await prisma.auditLog.findFirst({
+      where: {
+        request_id: requestId,
+        entity_id: revision.id,
+        action: "RESOURCE_REVISION_PUBLISHED",
+      },
+    });
+
+    expect(auditEvent).not.toBeNull();
+    expect(auditEvent?.actor_user_id).toBe(reviewerId);
+    expect(auditEvent?.entity_type).toBe("RESOURCE_REVISION");
+    expect(auditEvent?.after_data).toMatchObject({
+      status: "PUBLISHED",
+      supersededRevisionId: null,
+    });
+  });
+
+  it("supersedes the previous publication while preserving its publication timestamp", async () => {
+    const { resource, revision, previousPublishedRevision } =
+      await createApprovedRevisionFixture(true);
+
+    if (!previousPublishedRevision) {
+      throw new Error("Expected an existing published revision fixture.");
+    }
+
+    const requestId = `revision-publish-replacement-${randomUUID()}`;
+
+    const result = await publishResourceRevision(
+      resource.id,
+      revision.id,
+      createContext(requestId, "ADMINISTRATOR", reviewerId),
+      {
+        prisma,
+      },
+    );
+
+    expect(result.revision.status).toBe("PUBLISHED");
+    expect(result.revision.published_at).toBeInstanceOf(Date);
+
+    expect(result.supersededRevision).toMatchObject({
+      id: previousPublishedRevision.id,
+      status: "SUPERSEDED",
+      published_at: previousPublishedRevision.published_at,
+    });
+
+    const persistedPreviousRevision = await prisma.resourceRevision.findUnique({
+      where: {
+        id: previousPublishedRevision.id,
+      },
+    });
+
+    expect(persistedPreviousRevision?.status).toBe("SUPERSEDED");
+    expect(persistedPreviousRevision?.published_at).toEqual(previousPublishedRevision.published_at);
+
+    const persistedNewRevision = await prisma.resourceRevision.findUnique({
+      where: {
+        id: revision.id,
+      },
+    });
+
+    expect(persistedNewRevision?.status).toBe("PUBLISHED");
+    expect(persistedNewRevision?.published_at).toBeInstanceOf(Date);
+
+    const publishedCount = await prisma.resourceRevision.count({
+      where: {
+        resource_id: resource.id,
+        status: "PUBLISHED",
+      },
+    });
+
+    expect(publishedCount).toBe(1);
+
+    const auditEvent = await prisma.auditLog.findFirst({
+      where: {
+        request_id: requestId,
+        entity_id: revision.id,
+        action: "RESOURCE_REVISION_PUBLISHED",
+      },
+    });
+
+    expect(auditEvent).not.toBeNull();
+    expect(auditEvent?.before_data).toMatchObject({
+      previousPublishedRevisionId: previousPublishedRevision.id,
+    });
+    expect(auditEvent?.after_data).toMatchObject({
+      status: "PUBLISHED",
+      supersededRevisionId: previousPublishedRevision.id,
+    });
+  });
+
+  it("rolls back publication and supersession when the audit insert fails", async () => {
+    const { resource, revision, previousPublishedRevision } =
+      await createApprovedRevisionFixture(true);
+
+    if (!previousPublishedRevision) {
+      throw new Error("Expected an existing published revision fixture.");
+    }
+
+    const requestId = `revision-publish-rollback-${randomUUID()}`;
+
+    await expect(
+      publishResourceRevision(
+        resource.id,
+        revision.id,
+        createContext(requestId, "X".repeat(51), reviewerId),
+        {
+          prisma,
+        },
+      ),
+    ).rejects.toBeDefined();
+
+    const persistedRevision = await prisma.resourceRevision.findUnique({
+      where: {
+        id: revision.id,
+      },
+    });
+
+    expect(persistedRevision?.status).toBe("APPROVED");
+    expect(persistedRevision?.published_at).toBeNull();
+
+    const persistedPreviousRevision = await prisma.resourceRevision.findUnique({
+      where: {
+        id: previousPublishedRevision.id,
+      },
+    });
+
+    expect(persistedPreviousRevision?.status).toBe("PUBLISHED");
+    expect(persistedPreviousRevision?.published_at).toEqual(previousPublishedRevision.published_at);
+
+    const auditCount = await prisma.auditLog.count({
+      where: {
+        request_id: requestId,
+      },
+    });
+
+    expect(auditCount).toBe(0);
+  });
+
+  it("allows only one concurrent publication of the same approved revision", async () => {
+    const { resource, revision } = await createApprovedRevisionFixture();
+
+    const attempts = await Promise.allSettled([
+      publishResourceRevision(
+        resource.id,
+        revision.id,
+        createContext(`revision-publish-concurrent-a-${randomUUID()}`, "ADMINISTRATOR", reviewerId),
+        {
+          prisma,
+        },
+      ),
+      publishResourceRevision(
+        resource.id,
+        revision.id,
+        createContext(`revision-publish-concurrent-b-${randomUUID()}`, "ADMINISTRATOR", reviewerId),
+        {
+          prisma,
+        },
+      ),
+    ]);
+
+    const successful = attempts.filter((attempt) => attempt.status === "fulfilled");
+    const failed = attempts.filter((attempt) => attempt.status === "rejected");
+
+    expect(successful).toHaveLength(1);
+    expect(failed).toHaveLength(1);
+
+    if (failed[0]?.status === "rejected") {
+      expect(failed[0].reason).toBeInstanceOf(ResourceRevisionConflictError);
+    }
+
+    const persistedRevision = await prisma.resourceRevision.findUnique({
+      where: {
+        id: revision.id,
+      },
+    });
+
+    expect(persistedRevision?.status).toBe("PUBLISHED");
+    expect(persistedRevision?.published_at).toBeInstanceOf(Date);
+
+    const publishedCount = await prisma.resourceRevision.count({
+      where: {
+        resource_id: resource.id,
+        status: "PUBLISHED",
+      },
+    });
+
+    expect(publishedCount).toBe(1);
+
+    const auditCount = await prisma.auditLog.count({
+      where: {
+        entity_id: revision.id,
+        action: "RESOURCE_REVISION_PUBLISHED",
+      },
+    });
+
+    expect(auditCount).toBe(1);
   });
 });
