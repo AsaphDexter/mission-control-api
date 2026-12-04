@@ -16,6 +16,7 @@ import {
   listOwnResources,
   listPublishedResources,
   listResourceReviewQueue,
+  reviewResourceRevision,
   submitResourceRevision,
   updateResourceRevision,
   type ResourceServiceDependencies,
@@ -103,6 +104,9 @@ function createMockDependencies() {
   const createResourceRecord = vi.fn().mockResolvedValue(RESOURCE);
   const createRevisionRecord = vi.fn().mockResolvedValue(REVISION);
   const createAuditRecord = vi.fn().mockResolvedValue({ id: "audit-001" });
+  const createResourceReviewRecord = vi.fn().mockResolvedValue({
+    id: "resource-review-001",
+  });
 
   const findResourceForUpdate = vi.fn().mockResolvedValue({
     id: RESOURCE_ID,
@@ -138,6 +142,9 @@ function createMockDependencies() {
       updateMany: updateRevisionRecords,
       findUnique: findUpdatedRevision,
       aggregate: aggregateRevisionNumbers,
+    },
+    resourceReview: {
+      create: createResourceReviewRecord,
     },
     auditLog: {
       create: createAuditRecord,
@@ -176,6 +183,7 @@ function createMockDependencies() {
       createResourceRecord,
       createRevisionRecord,
       createAuditRecord,
+      createResourceReviewRecord,
       findResourceForUpdate,
       findRevisionForUpdate,
       updateRevisionRecords,
@@ -1629,6 +1637,342 @@ describe("Resource revision submission service", () => {
     ).rejects.toBe(auditError);
 
     expect(mocks.updateRevisionRecords).toHaveBeenCalledOnce();
+    expect(mocks.createAuditRecord).toHaveBeenCalledOnce();
+  });
+});
+
+describe("Resource revision review service", () => {
+  const reviewerContext = {
+    ...CONTEXT,
+    userId: "de1c9c0a-3d24-4a77-a1b3-123456789abc",
+    actorRoleSnapshot: "ADMINISTRATOR",
+  };
+
+  const pendingRevision = {
+    ...REVISION,
+    status: "PENDING_REVIEW",
+    submitted_at: CREATED_AT,
+    resource: {
+      created_by: USER_ID,
+      archived_at: null,
+    },
+  };
+
+  it("approves a pending revision and records the decision and audit event", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    const reviewedRevision = {
+      ...REVISION,
+      status: "APPROVED",
+      submitted_at: CREATED_AT,
+    };
+
+    const reviewRecord = {
+      id: "resource-review-001",
+      resource_revision_id: REVISION.id,
+      reviewer_id: reviewerContext.userId,
+      decision: "APPROVE",
+      feedback: "Approved.",
+      created_at: CREATED_AT,
+    };
+
+    mocks.findRevisionForUpdate.mockResolvedValue(pendingRevision);
+    mocks.findUpdatedRevision.mockResolvedValue(reviewedRevision);
+    mocks.createResourceReviewRecord.mockResolvedValue(reviewRecord);
+
+    const result = await reviewResourceRevision(
+      RESOURCE_ID,
+      REVISION.id,
+      {
+        decision: "APPROVE",
+        feedback: "  Approved.  ",
+      },
+      reviewerContext,
+      dependencies,
+    );
+
+    expect(result).toEqual({
+      revision: reviewedRevision,
+      review: reviewRecord,
+    });
+
+    expect(mocks.runTransaction).toHaveBeenCalledOnce();
+
+    expect(mocks.updateRevisionRecords).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          id: REVISION.id,
+          resource_id: RESOURCE_ID,
+          status: "PENDING_REVIEW",
+          submitted_at: CREATED_AT,
+        }),
+        data: {
+          status: "APPROVED",
+        },
+      }),
+    );
+
+    expect(mocks.createResourceReviewRecord).toHaveBeenCalledWith({
+      data: {
+        resource_revision_id: REVISION.id,
+        reviewer_id: reviewerContext.userId,
+        decision: "APPROVE",
+        feedback: "Approved.",
+      },
+    });
+
+    expect(mocks.createAuditRecord).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          actor_user_id: reviewerContext.userId,
+          actor_role_snapshot: "ADMINISTRATOR",
+          action: "RESOURCE_REVISION_REVIEWED",
+          entity_type: "RESOURCE_REVISION",
+          entity_id: REVISION.id,
+          request_id: CONTEXT.requestId,
+          after_data: expect.objectContaining({
+            status: "APPROVED",
+            decision: "APPROVE",
+            feedback: "Approved.",
+            reviewId: reviewRecord.id,
+          }),
+        }),
+      }),
+    );
+  });
+
+  it("requests changes and stores trimmed feedback", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    const reviewedRevision = {
+      ...REVISION,
+      status: "CHANGES_REQUESTED",
+      submitted_at: CREATED_AT,
+    };
+
+    mocks.findRevisionForUpdate.mockResolvedValue(pendingRevision);
+    mocks.findUpdatedRevision.mockResolvedValue(reviewedRevision);
+
+    const result = await reviewResourceRevision(
+      RESOURCE_ID,
+      REVISION.id,
+      {
+        decision: "REQUEST_CHANGES",
+        feedback: "  Please clarify the authentication examples.  ",
+      },
+      reviewerContext,
+      dependencies,
+    );
+
+    expect(result.revision.status).toBe("CHANGES_REQUESTED");
+
+    expect(mocks.updateRevisionRecords).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: {
+          status: "CHANGES_REQUESTED",
+        },
+      }),
+    );
+
+    expect(mocks.createResourceReviewRecord).toHaveBeenCalledWith({
+      data: {
+        resource_revision_id: REVISION.id,
+        reviewer_id: reviewerContext.userId,
+        decision: "REQUEST_CHANGES",
+        feedback: "Please clarify the authentication examples.",
+      },
+    });
+  });
+
+  it("rejects a change request without feedback", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    await expect(
+      reviewResourceRevision(
+        RESOURCE_ID,
+        REVISION.id,
+        {
+          decision: "REQUEST_CHANGES",
+        },
+        reviewerContext,
+        dependencies,
+      ),
+    ).rejects.toBeInstanceOf(InvalidResourceInputError);
+
+    expect(mocks.runTransaction).not.toHaveBeenCalled();
+  });
+
+  it("rejects a change request with whitespace-only feedback", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    await expect(
+      reviewResourceRevision(
+        RESOURCE_ID,
+        REVISION.id,
+        {
+          decision: "REQUEST_CHANGES",
+          feedback: "   ",
+        },
+        reviewerContext,
+        dependencies,
+      ),
+    ).rejects.toBeInstanceOf(InvalidResourceInputError);
+
+    expect(mocks.runTransaction).not.toHaveBeenCalled();
+  });
+
+  it("prevents a reviewer from reviewing their own submission", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    mocks.findRevisionForUpdate.mockResolvedValue({
+      ...pendingRevision,
+      created_by: reviewerContext.userId,
+    });
+
+    await expect(
+      reviewResourceRevision(
+        RESOURCE_ID,
+        REVISION.id,
+        {
+          decision: "APPROVE",
+        },
+        reviewerContext,
+        dependencies,
+      ),
+    ).rejects.toBeInstanceOf(ResourceRevisionConflictError);
+
+    expect(mocks.updateRevisionRecords).not.toHaveBeenCalled();
+    expect(mocks.createResourceReviewRecord).not.toHaveBeenCalled();
+  });
+
+  it("rejects review of an archived resource", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    mocks.findRevisionForUpdate.mockResolvedValue({
+      ...pendingRevision,
+      resource: {
+        created_by: USER_ID,
+        archived_at: CREATED_AT,
+      },
+    });
+
+    await expect(
+      reviewResourceRevision(
+        RESOURCE_ID,
+        REVISION.id,
+        {
+          decision: "APPROVE",
+        },
+        reviewerContext,
+        dependencies,
+      ),
+    ).rejects.toBeInstanceOf(ResourceRevisionConflictError);
+
+    expect(mocks.updateRevisionRecords).not.toHaveBeenCalled();
+    expect(mocks.createResourceReviewRecord).not.toHaveBeenCalled();
+  });
+
+  it("rejects a revision that is not pending review", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    mocks.findRevisionForUpdate.mockResolvedValue({
+      ...pendingRevision,
+      status: "DRAFT",
+    });
+
+    await expect(
+      reviewResourceRevision(
+        RESOURCE_ID,
+        REVISION.id,
+        {
+          decision: "APPROVE",
+        },
+        reviewerContext,
+        dependencies,
+      ),
+    ).rejects.toBeInstanceOf(ResourceRevisionConflictError);
+
+    expect(mocks.updateRevisionRecords).not.toHaveBeenCalled();
+    expect(mocks.createResourceReviewRecord).not.toHaveBeenCalled();
+  });
+
+  it("rejects a stale review decision when the revision changes concurrently", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    mocks.findRevisionForUpdate.mockResolvedValue(pendingRevision);
+    mocks.updateRevisionRecords.mockResolvedValue({
+      count: 0,
+    });
+
+    await expect(
+      reviewResourceRevision(
+        RESOURCE_ID,
+        REVISION.id,
+        {
+          decision: "APPROVE",
+        },
+        reviewerContext,
+        dependencies,
+      ),
+    ).rejects.toBeInstanceOf(ResourceRevisionConflictError);
+
+    expect(mocks.createResourceReviewRecord).not.toHaveBeenCalled();
+    expect(mocks.createAuditRecord).not.toHaveBeenCalled();
+  });
+
+  it("propagates a review persistence failure", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    mocks.findRevisionForUpdate.mockResolvedValue(pendingRevision);
+    mocks.createResourceReviewRecord.mockRejectedValue(new Error("Review persistence failed"));
+
+    await expect(
+      reviewResourceRevision(
+        RESOURCE_ID,
+        REVISION.id,
+        {
+          decision: "APPROVE",
+        },
+        reviewerContext,
+        dependencies,
+      ),
+    ).rejects.toThrow("Review persistence failed");
+
+    expect(mocks.updateRevisionRecords).toHaveBeenCalledOnce();
+    expect(mocks.createResourceReviewRecord).toHaveBeenCalledOnce();
+    expect(mocks.createAuditRecord).not.toHaveBeenCalled();
+  });
+
+  it("propagates an audit failure during review", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    mocks.findRevisionForUpdate.mockResolvedValue(pendingRevision);
+    mocks.findUpdatedRevision.mockResolvedValue({
+      ...REVISION,
+      status: "APPROVED",
+      submitted_at: CREATED_AT,
+    });
+
+    mocks.createResourceReviewRecord.mockResolvedValue({
+      id: "resource-review-001",
+    });
+
+    mocks.createAuditRecord.mockRejectedValue(new Error("Review audit failed"));
+
+    await expect(
+      reviewResourceRevision(
+        RESOURCE_ID,
+        REVISION.id,
+        {
+          decision: "APPROVE",
+        },
+        reviewerContext,
+        dependencies,
+      ),
+    ).rejects.toThrow("Review audit failed");
+
+    expect(mocks.updateRevisionRecords).toHaveBeenCalledOnce();
+    expect(mocks.createResourceReviewRecord).toHaveBeenCalledOnce();
     expect(mocks.createAuditRecord).toHaveBeenCalledOnce();
   });
 });

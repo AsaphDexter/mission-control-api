@@ -23,6 +23,11 @@ export interface UpdateResourceRevisionInput {
   externalUrl?: string | null;
 }
 
+export interface ReviewResourceRevisionInput {
+  decision: "APPROVE" | "REQUEST_CHANGES";
+  feedback?: string;
+}
+
 export interface CreateResourceContext {
   userId: string;
   actorRoleSnapshot: string | null;
@@ -639,6 +644,154 @@ export async function submitResourceRevision(
     });
 
     return submittedRevision;
+  });
+}
+
+export async function reviewResourceRevision(
+  resourceId: string,
+  revisionId: string,
+  input: ReviewResourceRevisionInput,
+  context: CreateResourceContext,
+  dependencies: ResourceServiceDependencies,
+) {
+  const feedback = input.feedback?.trim() || null;
+
+  if (input.decision === "REQUEST_CHANGES" && feedback === null) {
+    throw new InvalidResourceInputError(
+      "Feedback is required when requesting changes to a resource revision.",
+    );
+  }
+
+  return dependencies.prisma.$transaction(async (transaction) => {
+    const revision = await transaction.resourceRevision.findFirst({
+      where: {
+        id: revisionId,
+        resource_id: resourceId,
+      },
+      select: {
+        id: true,
+        resource_id: true,
+        revision_number: true,
+        category_id: true,
+        title: true,
+        summary: true,
+        body_markdown: true,
+        external_url: true,
+        created_by: true,
+        status: true,
+        submitted_at: true,
+        resource: {
+          select: {
+            created_by: true,
+            archived_at: true,
+          },
+        },
+      },
+    });
+
+    if (!revision) {
+      throw new ResourceRevisionNotFoundError();
+    }
+
+    if (revision.resource.archived_at !== null) {
+      throw new ResourceRevisionConflictError("An archived resource cannot be reviewed.");
+    }
+
+    if (revision.created_by === context.userId || revision.resource.created_by === context.userId) {
+      throw new ResourceRevisionConflictError(
+        "A reviewer cannot review their own resource submission.",
+      );
+    }
+
+    if (revision.status !== "PENDING_REVIEW") {
+      throw new ResourceRevisionConflictError(
+        "Only revisions pending review can receive a review decision.",
+      );
+    }
+
+    const newStatus = input.decision === "APPROVE" ? "APPROVED" : "CHANGES_REQUESTED";
+
+    // Compare-and-swap prevents multiple reviewers from deciding
+    // the same revision using an outdated database snapshot.
+    const updateResult = await transaction.resourceRevision.updateMany({
+      where: {
+        id: revision.id,
+        resource_id: resourceId,
+        revision_number: revision.revision_number,
+        category_id: revision.category_id,
+        title: revision.title,
+        summary: revision.summary,
+        body_markdown: revision.body_markdown,
+        external_url: revision.external_url,
+        status: "PENDING_REVIEW",
+        submitted_at: revision.submitted_at,
+      },
+      data: {
+        status: newStatus,
+      },
+    });
+
+    if (updateResult.count !== 1) {
+      throw new ResourceRevisionConflictError(
+        "The revision changed before the review decision was saved. Reload it and try again.",
+      );
+    }
+
+    const reviewedRevision = await transaction.resourceRevision.findUnique({
+      where: {
+        id: revision.id,
+      },
+      include: {
+        category: {
+          select: {
+            id: true,
+            name: true,
+            slug: true,
+          },
+        },
+      },
+    });
+
+    if (!reviewedRevision) {
+      throw new ResourceRevisionNotFoundError();
+    }
+
+    const review = await transaction.resourceReview.create({
+      data: {
+        resource_revision_id: revision.id,
+        reviewer_id: context.userId,
+        decision: input.decision,
+        feedback,
+      },
+    });
+
+    await transaction.auditLog.create({
+      data: {
+        actor_user_id: context.userId,
+        actor_role_snapshot: context.actorRoleSnapshot,
+        action: "RESOURCE_REVISION_REVIEWED",
+        entity_type: "RESOURCE_REVISION",
+        entity_id: revision.id,
+        request_id: context.requestId,
+        before_data: {
+          revisionNumber: revision.revision_number,
+          status: revision.status,
+          submittedAt: revision.submitted_at?.toISOString() ?? null,
+        },
+        after_data: {
+          revisionNumber: reviewedRevision.revision_number,
+          status: reviewedRevision.status,
+          decision: input.decision,
+          feedback,
+          reviewId: review.id,
+        },
+      },
+    });
+
+    return {
+      revision: reviewedRevision,
+      review,
+    };
   });
 }
 
