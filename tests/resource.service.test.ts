@@ -3,12 +3,14 @@ import { describe, expect, it, vi } from "vitest";
 import {
   InvalidResourceInputError,
   ResourceCategoryUnavailableError,
+  ResourceConflictError,
   ResourceNotFoundError,
   ResourceRevisionConflictError,
   ResourceRevisionNotFoundError,
 } from "../src/modules/resources/resource.errors.js";
 
 import {
+  archiveResource,
   createResource,
   createResourceRevision,
   getResourceById,
@@ -115,6 +117,10 @@ function createMockDependencies() {
     archived_at: null,
   });
 
+  const updateResourceRecords = vi.fn().mockResolvedValue({
+    count: 1,
+  });
+
   const findRevisionForUpdate = vi.fn().mockResolvedValue(REVISION);
 
   const updateRevisionRecords = vi.fn().mockResolvedValue({
@@ -136,6 +142,7 @@ function createMockDependencies() {
     resource: {
       create: createResourceRecord,
       findUnique: findResourceForUpdate,
+      updateMany: updateResourceRecords,
     },
     resourceRevision: {
       create: createRevisionRecord,
@@ -186,6 +193,7 @@ function createMockDependencies() {
       createAuditRecord,
       createResourceReviewRecord,
       findResourceForUpdate,
+      updateResourceRecords,
       findRevisionForUpdate,
       updateRevisionRecords,
       findUpdatedRevision,
@@ -2288,6 +2296,140 @@ describe("Resource revision publication service", () => {
     ).rejects.toBe(auditError);
 
     expect(mocks.updateRevisionRecords).toHaveBeenCalledTimes(2);
+    expect(mocks.createAuditRecord).toHaveBeenCalledOnce();
+  });
+});
+
+describe("Resource archiving service", () => {
+  it("archives a resource, all its revisions and records the audit event", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    mocks.updateRevisionRecords.mockResolvedValue({
+      count: 3,
+    });
+
+    const result = await archiveResource(RESOURCE_ID, CONTEXT, dependencies);
+
+    expect(result.resource.id).toBe(RESOURCE_ID);
+    expect(result.resource.archived_at).toBeInstanceOf(Date);
+    expect(result.archivedRevisionCount).toBe(3);
+
+    expect(mocks.findResourceForUpdate).toHaveBeenCalledOnce();
+
+    expect(mocks.updateResourceRecords).toHaveBeenCalledWith({
+      where: {
+        id: RESOURCE_ID,
+        archived_at: null,
+      },
+      data: {
+        archived_at: expect.any(Date),
+      },
+    });
+
+    expect(mocks.updateRevisionRecords).toHaveBeenCalledWith({
+      where: {
+        resource_id: RESOURCE_ID,
+        status: {
+          not: "ARCHIVED",
+        },
+      },
+      data: {
+        status: "ARCHIVED",
+      },
+    });
+
+    expect(mocks.createAuditRecord).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        actor_user_id: CONTEXT.userId,
+        actor_role_snapshot: CONTEXT.actorRoleSnapshot,
+        action: "RESOURCE_ARCHIVED",
+        entity_type: "RESOURCE",
+        entity_id: RESOURCE_ID,
+        request_id: CONTEXT.requestId,
+        before_data: {
+          archivedAt: null,
+        },
+        after_data: {
+          archivedAt: expect.any(String),
+          archivedRevisionCount: 3,
+        },
+      }),
+    });
+
+    expect(mocks.runTransaction).toHaveBeenCalledOnce();
+  });
+
+  it("returns not found when the resource does not exist", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    mocks.findResourceForUpdate.mockResolvedValue(null);
+
+    await expect(archiveResource(RESOURCE_ID, CONTEXT, dependencies)).rejects.toBeInstanceOf(
+      ResourceNotFoundError,
+    );
+
+    expect(mocks.updateResourceRecords).not.toHaveBeenCalled();
+    expect(mocks.updateRevisionRecords).not.toHaveBeenCalled();
+    expect(mocks.createAuditRecord).not.toHaveBeenCalled();
+  });
+
+  it("rejects an already archived resource", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    mocks.findResourceForUpdate.mockResolvedValue({
+      ...RESOURCE,
+      archived_at: CREATED_AT,
+    });
+
+    await expect(archiveResource(RESOURCE_ID, CONTEXT, dependencies)).rejects.toBeInstanceOf(
+      ResourceConflictError,
+    );
+
+    expect(mocks.updateResourceRecords).not.toHaveBeenCalled();
+    expect(mocks.updateRevisionRecords).not.toHaveBeenCalled();
+    expect(mocks.createAuditRecord).not.toHaveBeenCalled();
+  });
+
+  it("rejects archiving when the conditional resource update detects a concurrent change", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    mocks.updateResourceRecords.mockResolvedValue({
+      count: 0,
+    });
+
+    await expect(archiveResource(RESOURCE_ID, CONTEXT, dependencies)).rejects.toBeInstanceOf(
+      ResourceConflictError,
+    );
+
+    expect(mocks.updateResourceRecords).toHaveBeenCalledOnce();
+    expect(mocks.updateRevisionRecords).not.toHaveBeenCalled();
+    expect(mocks.createAuditRecord).not.toHaveBeenCalled();
+  });
+
+  it("allows a resource with no active revisions to be archived", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+
+    mocks.updateRevisionRecords.mockResolvedValue({
+      count: 0,
+    });
+
+    const result = await archiveResource(RESOURCE_ID, CONTEXT, dependencies);
+
+    expect(result.resource.archived_at).toBeInstanceOf(Date);
+    expect(result.archivedRevisionCount).toBe(0);
+    expect(mocks.createAuditRecord).toHaveBeenCalledOnce();
+  });
+
+  it("propagates an audit-log failure during archiving", async () => {
+    const { dependencies, mocks } = createMockDependencies();
+    const auditError = new Error("Resource archive audit failed");
+
+    mocks.createAuditRecord.mockRejectedValue(auditError);
+
+    await expect(archiveResource(RESOURCE_ID, CONTEXT, dependencies)).rejects.toBe(auditError);
+
+    expect(mocks.updateResourceRecords).toHaveBeenCalledOnce();
+    expect(mocks.updateRevisionRecords).toHaveBeenCalledOnce();
     expect(mocks.createAuditRecord).toHaveBeenCalledOnce();
   });
 });

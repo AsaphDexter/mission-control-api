@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { getPrismaClient } from "../../src/lib/prisma.js";
 import {
+  archiveResource,
   createResourceRevision,
   listResourceReviewQueue,
   publishResourceRevision,
@@ -11,7 +12,10 @@ import {
   submitResourceRevision,
   updateResourceRevision,
 } from "../../src/modules/resources/resource.service.js";
-import { ResourceRevisionConflictError } from "../../src/modules/resources/resource.errors.js";
+import {
+  ResourceConflictError,
+  ResourceRevisionConflictError,
+} from "../../src/modules/resources/resource.errors.js";
 
 // These tests must only run against the disposable local integration database.
 const databaseUrl = process.env.DATABASE_URL;
@@ -1195,6 +1199,176 @@ describe("PostgreSQL resource revision management", () => {
       where: {
         entity_id: revision.id,
         action: "RESOURCE_REVISION_PUBLISHED",
+      },
+    });
+
+    expect(auditCount).toBe(1);
+  });
+
+  it("archives a resource and all its revisions while preserving published content", async () => {
+    const { resource, publishedRevision } = await createPublishedResourceFixture();
+    const draftRevision = await createDraftRevision(resource.id);
+    const requestId = `resource-archive-${randomUUID()}`;
+
+    const result = await archiveResource(
+      resource.id,
+      createContext(requestId, "ADMINISTRATOR", reviewerId),
+      {
+        prisma,
+      },
+    );
+
+    expect(result.resource.id).toBe(resource.id);
+    expect(result.resource.archived_at).toBeInstanceOf(Date);
+    expect(result.archivedRevisionCount).toBe(2);
+
+    const persistedResource = await prisma.resource.findUnique({
+      where: {
+        id: resource.id,
+      },
+    });
+
+    expect(persistedResource?.archived_at).toBeInstanceOf(Date);
+
+    const persistedPublishedRevision = await prisma.resourceRevision.findUnique({
+      where: {
+        id: publishedRevision.id,
+      },
+    });
+
+    expect(persistedPublishedRevision?.status).toBe("ARCHIVED");
+    expect(persistedPublishedRevision?.published_at).toEqual(publishedRevision.published_at);
+    expect(persistedPublishedRevision?.title).toBe(publishedRevision.title);
+    expect(persistedPublishedRevision?.body_markdown).toBe(publishedRevision.body_markdown);
+
+    const persistedDraftRevision = await prisma.resourceRevision.findUnique({
+      where: {
+        id: draftRevision.id,
+      },
+    });
+
+    expect(persistedDraftRevision?.status).toBe("ARCHIVED");
+
+    const auditEvent = await prisma.auditLog.findFirst({
+      where: {
+        request_id: requestId,
+        entity_id: resource.id,
+        action: "RESOURCE_ARCHIVED",
+      },
+    });
+
+    expect(auditEvent).not.toBeNull();
+    expect(auditEvent?.actor_user_id).toBe(reviewerId);
+    expect(auditEvent?.entity_type).toBe("RESOURCE");
+    expect(auditEvent?.after_data).toMatchObject({
+      archivedRevisionCount: 2,
+    });
+  });
+
+  it("rolls back resource and revision archiving when audit insertion fails", async () => {
+    const { resource, publishedRevision } = await createPublishedResourceFixture();
+    const draftRevision = await createDraftRevision(resource.id);
+    const requestId = `resource-archive-rollback-${randomUUID()}`;
+
+    await expect(
+      archiveResource(resource.id, createContext(requestId, "X".repeat(51), reviewerId), {
+        prisma,
+      }),
+    ).rejects.toBeDefined();
+
+    const persistedResource = await prisma.resource.findUnique({
+      where: {
+        id: resource.id,
+      },
+    });
+
+    expect(persistedResource?.archived_at).toBeNull();
+
+    const persistedPublishedRevision = await prisma.resourceRevision.findUnique({
+      where: {
+        id: publishedRevision.id,
+      },
+    });
+
+    expect(persistedPublishedRevision?.status).toBe("PUBLISHED");
+    expect(persistedPublishedRevision?.published_at).toEqual(publishedRevision.published_at);
+
+    const persistedDraftRevision = await prisma.resourceRevision.findUnique({
+      where: {
+        id: draftRevision.id,
+      },
+    });
+
+    expect(persistedDraftRevision?.status).toBe("DRAFT");
+
+    const auditCount = await prisma.auditLog.count({
+      where: {
+        request_id: requestId,
+      },
+    });
+
+    expect(auditCount).toBe(0);
+  });
+
+  it("allows only one concurrent archive operation for a resource", async () => {
+    const { resource, publishedRevision } = await createPublishedResourceFixture();
+    const draftRevision = await createDraftRevision(resource.id);
+
+    const attempts = await Promise.allSettled([
+      archiveResource(
+        resource.id,
+        createContext(`resource-archive-concurrent-a-${randomUUID()}`, "ADMINISTRATOR", reviewerId),
+        {
+          prisma,
+        },
+      ),
+      archiveResource(
+        resource.id,
+        createContext(`resource-archive-concurrent-b-${randomUUID()}`, "ADMINISTRATOR", reviewerId),
+        {
+          prisma,
+        },
+      ),
+    ]);
+
+    const successful = attempts.filter((attempt) => attempt.status === "fulfilled");
+    const failed = attempts.filter((attempt) => attempt.status === "rejected");
+
+    expect(successful).toHaveLength(1);
+    expect(failed).toHaveLength(1);
+
+    if (failed[0]?.status === "rejected") {
+      expect(failed[0].reason).toBeInstanceOf(ResourceConflictError);
+    }
+
+    const persistedResource = await prisma.resource.findUnique({
+      where: {
+        id: resource.id,
+      },
+    });
+
+    expect(persistedResource?.archived_at).toBeInstanceOf(Date);
+
+    const persistedPublishedRevision = await prisma.resourceRevision.findUnique({
+      where: {
+        id: publishedRevision.id,
+      },
+    });
+
+    expect(persistedPublishedRevision?.status).toBe("ARCHIVED");
+
+    const persistedDraftRevision = await prisma.resourceRevision.findUnique({
+      where: {
+        id: draftRevision.id,
+      },
+    });
+
+    expect(persistedDraftRevision?.status).toBe("ARCHIVED");
+
+    const auditCount = await prisma.auditLog.count({
+      where: {
+        entity_id: resource.id,
+        action: "RESOURCE_ARCHIVED",
       },
     });
 

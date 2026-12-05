@@ -2,6 +2,7 @@ import type { PrismaClient } from "../../generated/prisma/client.js";
 import {
   InvalidResourceInputError,
   ResourceCategoryUnavailableError,
+  ResourceConflictError,
   ResourceNotFoundError,
   ResourceRevisionConflictError,
   ResourceRevisionNotFoundError,
@@ -909,7 +910,7 @@ export async function publishResourceRevision(
 
     if (publishResult.count !== 1) {
       throw new ResourceRevisionConflictError(
-        "The approved revision changed before it could be published. Reload it and try again.",
+        "The approved revision changed before it could be published. Reload the resource and try again.",
       );
     }
 
@@ -964,6 +965,90 @@ export async function publishResourceRevision(
             status: "SUPERSEDED" as const,
           }
         : null,
+    };
+  });
+}
+
+export async function archiveResource(
+  resourceId: string,
+  context: CreateResourceContext,
+  dependencies: ResourceServiceDependencies,
+) {
+  return dependencies.prisma.$transaction(async (transaction) => {
+    const resource = await transaction.resource.findUnique({
+      where: {
+        id: resourceId,
+      },
+      select: {
+        id: true,
+        archived_at: true,
+      },
+    });
+
+    if (!resource) {
+      throw new ResourceNotFoundError();
+    }
+
+    if (resource.archived_at !== null) {
+      throw new ResourceConflictError("This resource has already been archived.");
+    }
+
+    const archivedAt = new Date();
+
+    // Compare-and-swap ensures only one concurrent archive operation wins.
+    const archiveResult = await transaction.resource.updateMany({
+      where: {
+        id: resourceId,
+        archived_at: null,
+      },
+      data: {
+        archived_at: archivedAt,
+      },
+    });
+
+    if (archiveResult.count !== 1) {
+      throw new ResourceConflictError(
+        "The resource changed before it could be archived. Reload it and try again.",
+      );
+    }
+
+    // Archive every revision while retaining its content and publication history.
+    const revisionArchiveResult = await transaction.resourceRevision.updateMany({
+      where: {
+        resource_id: resourceId,
+        status: {
+          not: "ARCHIVED",
+        },
+      },
+      data: {
+        status: "ARCHIVED",
+      },
+    });
+
+    await transaction.auditLog.create({
+      data: {
+        actor_user_id: context.userId,
+        actor_role_snapshot: context.actorRoleSnapshot,
+        action: "RESOURCE_ARCHIVED",
+        entity_type: "RESOURCE",
+        entity_id: resourceId,
+        request_id: context.requestId,
+        before_data: {
+          archivedAt: null,
+        },
+        after_data: {
+          archivedAt: archivedAt.toISOString(),
+          archivedRevisionCount: revisionArchiveResult.count,
+        },
+      },
+    });
+
+    return {
+      resource: {
+        id: resource.id,
+        archived_at: archivedAt,
+      },
+      archivedRevisionCount: revisionArchiveResult.count,
     };
   });
 }

@@ -1,6 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 
 import {
+  archiveResource,
   createResource,
   createResourceRevision,
   getResourceById,
@@ -21,6 +22,7 @@ import { userHasPermissions } from "../authorization/authorization.service.js";
 import {
   InvalidResourceInputError,
   ResourceCategoryUnavailableError,
+  ResourceConflictError,
   ResourceNotFoundError,
   ResourceRevisionConflictError,
   ResourceRevisionNotFoundError,
@@ -155,6 +157,10 @@ function handleResourceError(
 
   if (error instanceof ResourceNotFoundError) {
     return reply.code(404).send(errorResponse(request.id, "RESOURCE_NOT_FOUND", error.message));
+  }
+
+  if (error instanceof ResourceConflictError) {
+    return reply.code(409).send(errorResponse(request.id, "RESOURCE_CONFLICT", error.message));
   }
 
   if (error instanceof ResourceRevisionNotFoundError) {
@@ -815,6 +821,69 @@ export async function resourceRoutes(app: FastifyInstance): Promise<void> {
                   publishedAt: result.supersededRevision.published_at?.toISOString() ?? null,
                 }
               : null,
+          },
+          meta: {
+            requestId: request.id,
+          },
+        });
+      } catch (error) {
+        return handleResourceError(error, request, reply);
+      }
+    },
+  );
+
+  app.post<{ Params: ResourceIdParams }>(
+    "/api/v1/resources/:id/archive",
+    {
+      preHandler: [app.authenticate, app.authorize("resources.archive")],
+      schema: resourceIdSchema,
+      attachValidation: true,
+    },
+    async (request, reply) => {
+      if (request.validationError) {
+        return reply.code(400).send(validationErrorResponse(request.id));
+      }
+
+      const user = request.authenticatedUser;
+
+      if (!user) {
+        return reply
+          .code(401)
+          .send(
+            errorResponse(
+              request.id,
+              "UNAUTHENTICATED",
+              "A valid authenticated session is required.",
+            ),
+          );
+      }
+
+      try {
+        const actorRoleSnapshot = user.roles.includes("ADMINISTRATOR")
+          ? "ADMINISTRATOR"
+          : user.roles.includes("CONTRIBUTOR")
+            ? "CONTRIBUTOR"
+            : null;
+
+        const result = await archiveResource(
+          request.params.id,
+          {
+            userId: user.id,
+            actorRoleSnapshot,
+            requestId: request.id,
+          },
+          {
+            prisma: app.prisma,
+          },
+        );
+
+        return reply.code(200).send({
+          data: {
+            resource: {
+              id: result.resource.id,
+              archivedAt: result.resource.archived_at.toISOString(),
+            },
+            archivedRevisionCount: result.archivedRevisionCount,
           },
           meta: {
             requestId: request.id,

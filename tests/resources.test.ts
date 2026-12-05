@@ -31,6 +31,7 @@ const createRevisionRecord = vi.fn();
 const createAuditRecord = vi.fn();
 const createResourceReviewRecord = vi.fn();
 const findResourceForUpdate = vi.fn();
+const updateResourceRecords = vi.fn();
 const findRevisionForUpdate = vi.fn();
 const updateRevisionRecords = vi.fn();
 const findUpdatedRevision = vi.fn();
@@ -46,6 +47,7 @@ const transactionClient = {
   resource: {
     create: createResourceRecord,
     findUnique: findResourceForUpdate,
+    updateMany: updateResourceRecords,
   },
   resourceRevision: {
     create: createRevisionRecord,
@@ -213,6 +215,10 @@ describe("Resource HTTP routes", () => {
     });
 
     findResourceForUpdate.mockReset().mockResolvedValue(RESOURCE);
+
+    updateResourceRecords.mockReset().mockResolvedValue({
+      count: 1,
+    });
 
     findRevisionForUpdate.mockReset().mockResolvedValue(REVISION);
 
@@ -2146,5 +2152,161 @@ describe("Resource HTTP routes", () => {
 
     expectError(response, 400, "VALIDATION_ERROR");
     expect(runTransaction).not.toHaveBeenCalled();
+  });
+
+  it("allows an authorised administrator to archive a resource", async () => {
+    findUser.mockResolvedValue(activeUser("ADMINISTRATOR"));
+    grantPermissions("resources.archive");
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/v1/resources/${RESOURCE_ID}/archive`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+
+    expect(response.json()).toMatchObject({
+      data: {
+        resource: {
+          id: RESOURCE_ID,
+          archivedAt: expect.any(String),
+        },
+        archivedRevisionCount: 1,
+      },
+      meta: {
+        requestId: expect.any(String),
+      },
+    });
+
+    expect(updateResourceRecords).toHaveBeenCalledOnce();
+    expect(updateRevisionRecords).toHaveBeenCalledOnce();
+
+    expect(createAuditRecord).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          action: "RESOURCE_ARCHIVED",
+          entity_type: "RESOURCE",
+          entity_id: RESOURCE_ID,
+        }),
+      }),
+    );
+  });
+
+  it("rejects unauthenticated access to the resource archive endpoint", async () => {
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/v1/resources/${RESOURCE_ID}/archive`,
+    });
+
+    expect(response.statusCode).toBe(401);
+    expect(runTransaction).not.toHaveBeenCalled();
+  });
+
+  it("rejects users without resources.archive permission", async () => {
+    findUser.mockResolvedValue(activeUser("CONTRIBUTOR"));
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/v1/resources/${RESOURCE_ID}/archive`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expectError(response, 403, "FORBIDDEN");
+    expect(runTransaction).not.toHaveBeenCalled();
+  });
+
+  it("returns HTTP 404 when the resource to archive does not exist", async () => {
+    findUser.mockResolvedValue(activeUser("ADMINISTRATOR"));
+    grantPermissions("resources.archive");
+    findResourceForUpdate.mockResolvedValue(null);
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/v1/resources/${RESOURCE_ID}/archive`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expectError(response, 404, "RESOURCE_NOT_FOUND");
+    expect(updateResourceRecords).not.toHaveBeenCalled();
+    expect(updateRevisionRecords).not.toHaveBeenCalled();
+    expect(createAuditRecord).not.toHaveBeenCalled();
+  });
+
+  it("returns HTTP 409 when the resource is already archived", async () => {
+    findUser.mockResolvedValue(activeUser("ADMINISTRATOR"));
+    grantPermissions("resources.archive");
+
+    findResourceForUpdate.mockResolvedValue({
+      ...RESOURCE,
+      archived_at: CREATED_AT,
+    });
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/v1/resources/${RESOURCE_ID}/archive`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expectError(response, 409, "RESOURCE_CONFLICT");
+    expect(updateResourceRecords).not.toHaveBeenCalled();
+    expect(updateRevisionRecords).not.toHaveBeenCalled();
+    expect(createAuditRecord).not.toHaveBeenCalled();
+  });
+
+  it("returns HTTP 400 when the archive request contains a malformed resource UUID", async () => {
+    findUser.mockResolvedValue(activeUser("ADMINISTRATOR"));
+    grantPermissions("resources.archive");
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/v1/resources/not-a-uuid/archive",
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expectError(response, 400, "VALIDATION_ERROR");
+    expect(runTransaction).not.toHaveBeenCalled();
+  });
+
+  it("returns HTTP 500 when resource archive audit logging fails", async () => {
+    findUser.mockResolvedValue(activeUser("ADMINISTRATOR"));
+    grantPermissions("resources.archive");
+
+    createAuditRecord.mockRejectedValue(new Error("Resource archive audit failed"));
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/v1/resources/${RESOURCE_ID}/archive`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expectError(response, 500, "INTERNAL_SERVER_ERROR");
+    expect(updateResourceRecords).toHaveBeenCalledOnce();
+    expect(updateRevisionRecords).toHaveBeenCalledOnce();
+    expect(createAuditRecord).toHaveBeenCalledOnce();
   });
 });
