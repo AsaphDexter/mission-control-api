@@ -29,8 +29,10 @@ const findActiveCategory = vi.fn();
 const createResourceRecord = vi.fn();
 const createRevisionRecord = vi.fn();
 const createAuditRecord = vi.fn();
+const findArchiveAuditRecord = vi.fn();
 const createResourceReviewRecord = vi.fn();
 const findResourceForUpdate = vi.fn();
+const findRevisionStatuses = vi.fn();
 const updateResourceRecords = vi.fn();
 const findRevisionForUpdate = vi.fn();
 const updateRevisionRecords = vi.fn();
@@ -52,6 +54,7 @@ const transactionClient = {
   resourceRevision: {
     create: createRevisionRecord,
     findFirst: findRevisionForUpdate,
+    findMany: findRevisionStatuses,
     updateMany: updateRevisionRecords,
     findUnique: findUpdatedRevision,
     aggregate: aggregateRevisionNumbers,
@@ -61,6 +64,7 @@ const transactionClient = {
   },
   auditLog: {
     create: createAuditRecord,
+    findFirst: findArchiveAuditRecord,
   },
 };
 
@@ -207,6 +211,7 @@ describe("Resource HTTP routes", () => {
     createAuditRecord.mockReset().mockResolvedValue({
       id: "audit-001",
     });
+    findArchiveAuditRecord.mockReset().mockResolvedValue(null);
     createResourceReviewRecord.mockReset().mockResolvedValue({
       id: "resource-review-001",
       decision: "APPROVE",
@@ -221,6 +226,13 @@ describe("Resource HTTP routes", () => {
     });
 
     findRevisionForUpdate.mockReset().mockResolvedValue(REVISION);
+
+    findRevisionStatuses.mockReset().mockResolvedValue([
+      {
+        id: REVISION_ID,
+        status: "DRAFT",
+      },
+    ]);
 
     updateRevisionRecords.mockReset().mockResolvedValue({
       count: 1,
@@ -2308,5 +2320,171 @@ describe("Resource HTTP routes", () => {
     expect(updateResourceRecords).toHaveBeenCalledOnce();
     expect(updateRevisionRecords).toHaveBeenCalledOnce();
     expect(createAuditRecord).toHaveBeenCalledOnce();
+  });
+  describe("Resource restoration route", () => {
+    const revisionStates = [
+      {
+        revisionId: REVISION_ID,
+        status: "DRAFT",
+      },
+    ];
+
+    function prepareRestoration() {
+      findResourceForUpdate.mockResolvedValue({
+        ...RESOURCE,
+        archived_at: CREATED_AT,
+      });
+
+      findArchiveAuditRecord.mockResolvedValue({
+        before_data: {
+          archivedAt: null,
+          revisionStates,
+        },
+        after_data: {
+          archivedAt: CREATED_AT.toISOString(),
+          archivedRevisionCount: 1,
+        },
+      });
+
+      findRevisionStatuses.mockResolvedValue([
+        {
+          id: REVISION_ID,
+          status: "ARCHIVED",
+        },
+      ]);
+    }
+
+    it("restores an archived resource for an authorised administrator", async () => {
+      findUser.mockResolvedValue(activeUser("ADMINISTRATOR"));
+      grantPermissions("resources.restore");
+      prepareRestoration();
+
+      const token = await makeAccessToken();
+
+      const response = await app.inject({
+        method: "POST",
+        url: `/api/v1/resources/${RESOURCE_ID}/restore`,
+        headers: {
+          authorization: `Bearer ${token}`,
+        },
+      });
+
+      expect(response.statusCode).toBe(200);
+
+      expect(response.json()).toMatchObject({
+        data: {
+          resource: {
+            id: RESOURCE_ID,
+            restoredAt: expect.any(String),
+          },
+          restoredRevisionCount: 1,
+        },
+        meta: {
+          requestId: expect.any(String),
+        },
+      });
+
+      expect(findArchiveAuditRecord).toHaveBeenCalledOnce();
+      expect(updateResourceRecords).toHaveBeenCalledOnce();
+      expect(updateRevisionRecords).toHaveBeenCalledOnce();
+
+      expect(createAuditRecord).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            action: "RESOURCE_RESTORED",
+            entity_type: "RESOURCE",
+            entity_id: RESOURCE_ID,
+          }),
+        }),
+      );
+    });
+
+    it("rejects unauthenticated restoration requests", async () => {
+      const response = await app.inject({
+        method: "POST",
+        url: `/api/v1/resources/${RESOURCE_ID}/restore`,
+      });
+
+      expect(response.statusCode).toBe(401);
+      expect(runTransaction).not.toHaveBeenCalled();
+    });
+
+    it("rejects users without resources.restore permission", async () => {
+      findUser.mockResolvedValue(activeUser("CONTRIBUTOR"));
+
+      const token = await makeAccessToken();
+
+      const response = await app.inject({
+        method: "POST",
+        url: `/api/v1/resources/${RESOURCE_ID}/restore`,
+        headers: {
+          authorization: `Bearer ${token}`,
+        },
+      });
+
+      expectError(response, 403, "FORBIDDEN");
+      expect(runTransaction).not.toHaveBeenCalled();
+    });
+
+    it("rejects a malformed resource UUID", async () => {
+      findUser.mockResolvedValue(activeUser("ADMINISTRATOR"));
+      grantPermissions("resources.restore");
+
+      const token = await makeAccessToken();
+
+      const response = await app.inject({
+        method: "POST",
+        url: "/api/v1/resources/not-a-uuid/restore",
+        headers: {
+          authorization: `Bearer ${token}`,
+        },
+      });
+
+      expectError(response, 400, "VALIDATION_ERROR");
+      expect(runTransaction).not.toHaveBeenCalled();
+    });
+
+    it("returns HTTP 409 when the resource is not archived", async () => {
+      findUser.mockResolvedValue(activeUser("ADMINISTRATOR"));
+      grantPermissions("resources.restore");
+
+      const token = await makeAccessToken();
+
+      const response = await app.inject({
+        method: "POST",
+        url: `/api/v1/resources/${RESOURCE_ID}/restore`,
+        headers: {
+          authorization: `Bearer ${token}`,
+        },
+      });
+
+      expectError(response, 409, "RESOURCE_CONFLICT");
+      expect(findArchiveAuditRecord).not.toHaveBeenCalled();
+      expect(updateResourceRecords).not.toHaveBeenCalled();
+    });
+
+    it("returns HTTP 409 when the archive snapshot is unavailable", async () => {
+      findUser.mockResolvedValue(activeUser("ADMINISTRATOR"));
+      grantPermissions("resources.restore");
+
+      findResourceForUpdate.mockResolvedValue({
+        ...RESOURCE,
+        archived_at: CREATED_AT,
+      });
+
+      const token = await makeAccessToken();
+
+      const response = await app.inject({
+        method: "POST",
+        url: `/api/v1/resources/${RESOURCE_ID}/restore`,
+        headers: {
+          authorization: `Bearer ${token}`,
+        },
+      });
+
+      expectError(response, 409, "RESOURCE_CONFLICT");
+      expect(updateResourceRecords).not.toHaveBeenCalled();
+      expect(updateRevisionRecords).not.toHaveBeenCalled();
+    });
   });
 });

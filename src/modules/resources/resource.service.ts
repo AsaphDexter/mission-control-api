@@ -969,6 +969,69 @@ export async function publishResourceRevision(
   });
 }
 
+const RESTORABLE_RESOURCE_REVISION_STATUSES = [
+  "DRAFT",
+  "PENDING_REVIEW",
+  "CHANGES_REQUESTED",
+  "PUBLISHED",
+  "REJECTED",
+  "SUPERSEDED",
+  "APPROVED",
+] as const;
+
+type RestorableResourceRevisionStatus = (typeof RESTORABLE_RESOURCE_REVISION_STATUSES)[number];
+
+interface ResourceRevisionStatusSnapshot {
+  revisionId: string;
+  status: RestorableResourceRevisionStatus;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseRevisionStatusSnapshot(beforeData: unknown): ResourceRevisionStatusSnapshot[] | null {
+  if (!isRecord(beforeData) || beforeData.archivedAt !== null) {
+    return null;
+  }
+
+  const rawStates = beforeData.revisionStates;
+
+  if (!Array.isArray(rawStates)) {
+    return null;
+  }
+
+  const revisionIds = new Set<string>();
+  const snapshot: ResourceRevisionStatusSnapshot[] = [];
+
+  for (const rawState of rawStates) {
+    if (!isRecord(rawState)) {
+      return null;
+    }
+
+    const { revisionId, status } = rawState;
+
+    if (
+      typeof revisionId !== "string" ||
+      revisionId.length === 0 ||
+      typeof status !== "string" ||
+      !RESTORABLE_RESOURCE_REVISION_STATUSES.some((allowedStatus) => allowedStatus === status) ||
+      revisionIds.has(revisionId)
+    ) {
+      return null;
+    }
+
+    revisionIds.add(revisionId);
+
+    snapshot.push({
+      revisionId,
+      status: status as RestorableResourceRevisionStatus,
+    });
+  }
+
+  return snapshot;
+}
+
 export async function archiveResource(
   resourceId: string,
   context: CreateResourceContext,
@@ -993,6 +1056,24 @@ export async function archiveResource(
       throw new ResourceConflictError("This resource has already been archived.");
     }
 
+    // Capture every revision's status before changing it.
+    // Revisions already archived are deliberately excluded.
+    const revisionsToArchive = await transaction.resourceRevision.findMany({
+      where: {
+        resource_id: resourceId,
+        status: {
+          not: "ARCHIVED",
+        },
+      },
+      orderBy: {
+        revision_number: "asc",
+      },
+      select: {
+        id: true,
+        status: true,
+      },
+    });
+
     const archivedAt = new Date();
 
     // Compare-and-swap ensures only one concurrent archive operation wins.
@@ -1012,18 +1093,26 @@ export async function archiveResource(
       );
     }
 
-    // Archive every revision while retaining its content and publication history.
-    const revisionArchiveResult = await transaction.resourceRevision.updateMany({
-      where: {
-        resource_id: resourceId,
-        status: {
-          not: "ARCHIVED",
+    // Change each revision conditionally, using the exact status captured above.
+    // If a revision changed after the snapshot was read, abort the whole transaction.
+    for (const revision of revisionsToArchive) {
+      const revisionArchiveResult = await transaction.resourceRevision.updateMany({
+        where: {
+          id: revision.id,
+          resource_id: resourceId,
+          status: revision.status,
         },
-      },
-      data: {
-        status: "ARCHIVED",
-      },
-    });
+        data: {
+          status: "ARCHIVED",
+        },
+      });
+
+      if (revisionArchiveResult.count !== 1) {
+        throw new ResourceConflictError(
+          "A resource revision changed during archiving. Reload the resource and try again.",
+        );
+      }
+    }
 
     await transaction.auditLog.create({
       data: {
@@ -1035,10 +1124,14 @@ export async function archiveResource(
         request_id: context.requestId,
         before_data: {
           archivedAt: null,
+          revisionStates: revisionsToArchive.map((revision) => ({
+            revisionId: revision.id,
+            status: revision.status,
+          })),
         },
         after_data: {
           archivedAt: archivedAt.toISOString(),
-          archivedRevisionCount: revisionArchiveResult.count,
+          archivedRevisionCount: revisionsToArchive.length,
         },
       },
     });
@@ -1048,7 +1141,175 @@ export async function archiveResource(
         id: resource.id,
         archived_at: archivedAt,
       },
-      archivedRevisionCount: revisionArchiveResult.count,
+      archivedRevisionCount: revisionsToArchive.length,
+    };
+  });
+}
+
+export async function restoreResource(
+  resourceId: string,
+  context: CreateResourceContext,
+  dependencies: ResourceServiceDependencies,
+) {
+  return dependencies.prisma.$transaction(async (transaction) => {
+    const resource = await transaction.resource.findUnique({
+      where: {
+        id: resourceId,
+      },
+      select: {
+        id: true,
+        archived_at: true,
+      },
+    });
+
+    if (!resource) {
+      throw new ResourceNotFoundError();
+    }
+
+    if (resource.archived_at === null) {
+      throw new ResourceConflictError("This resource is not archived.");
+    }
+
+    const archiveEvent = await transaction.auditLog.findFirst({
+      where: {
+        entity_type: "RESOURCE",
+        entity_id: resourceId,
+        action: "RESOURCE_ARCHIVED",
+      },
+      orderBy: [
+        {
+          created_at: "desc",
+        },
+        {
+          id: "desc",
+        },
+      ],
+      select: {
+        before_data: true,
+        after_data: true,
+      },
+    });
+
+    if (!archiveEvent || !isRecord(archiveEvent.after_data)) {
+      throw new ResourceConflictError(
+        "The resource does not have a valid archive snapshot and cannot be safely restored.",
+      );
+    }
+
+    const revisionStates = parseRevisionStatusSnapshot(archiveEvent.before_data);
+    const archivedAtSnapshot = archiveEvent.after_data.archivedAt;
+    const archivedRevisionCount = archiveEvent.after_data.archivedRevisionCount;
+
+    if (
+      revisionStates === null ||
+      archivedAtSnapshot !== resource.archived_at.toISOString() ||
+      archivedRevisionCount !== revisionStates.length
+    ) {
+      throw new ResourceConflictError(
+        "The resource archive snapshot is missing, incomplete or does not match its current archived state.",
+      );
+    }
+
+    const currentRevisions = await transaction.resourceRevision.findMany({
+      where: {
+        resource_id: resourceId,
+      },
+      select: {
+        id: true,
+        status: true,
+      },
+    });
+
+    const currentRevisionStatuses = new Map(
+      currentRevisions.map((revision) => [revision.id, revision.status]),
+    );
+
+    const snapshotRevisionIds = new Set(revisionStates.map((revision) => revision.revisionId));
+
+    for (const revision of revisionStates) {
+      if (currentRevisionStatuses.get(revision.revisionId) !== "ARCHIVED") {
+        throw new ResourceConflictError(
+          "A revision has changed since the resource was archived. Restoration has been cancelled.",
+        );
+      }
+    }
+
+    const hasUnexpectedActiveRevision = currentRevisions.some(
+      (revision) => !snapshotRevisionIds.has(revision.id) && revision.status !== "ARCHIVED",
+    );
+
+    if (hasUnexpectedActiveRevision) {
+      throw new ResourceConflictError(
+        "The resource contains an unexpected active revision. Restoration has been cancelled.",
+      );
+    }
+
+    const restoredAt = new Date();
+
+    const restoreResult = await transaction.resource.updateMany({
+      where: {
+        id: resourceId,
+        archived_at: resource.archived_at,
+      },
+      data: {
+        archived_at: null,
+      },
+    });
+
+    if (restoreResult.count !== 1) {
+      throw new ResourceConflictError(
+        "The resource changed before it could be restored. Reload it and try again.",
+      );
+    }
+
+    for (const revision of revisionStates) {
+      const revisionRestoreResult = await transaction.resourceRevision.updateMany({
+        where: {
+          id: revision.revisionId,
+          resource_id: resourceId,
+          status: "ARCHIVED",
+        },
+        data: {
+          status: revision.status,
+        },
+      });
+
+      if (revisionRestoreResult.count !== 1) {
+        throw new ResourceConflictError(
+          "A resource revision changed during restoration. Reload the resource and try again.",
+        );
+      }
+    }
+
+    await transaction.auditLog.create({
+      data: {
+        actor_user_id: context.userId,
+        actor_role_snapshot: context.actorRoleSnapshot,
+        action: "RESOURCE_RESTORED",
+        entity_type: "RESOURCE",
+        entity_id: resourceId,
+        request_id: context.requestId,
+        before_data: {
+          archivedAt: resource.archived_at.toISOString(),
+          revisionStates: revisionStates.map((revision) => ({
+            revisionId: revision.revisionId,
+            status: revision.status,
+          })),
+        },
+        after_data: {
+          archivedAt: null,
+          restoredAt: restoredAt.toISOString(),
+          restoredRevisionCount: revisionStates.length,
+        },
+      },
+    });
+
+    return {
+      resource: {
+        id: resource.id,
+        restored_at: restoredAt,
+      },
+      restoredRevisionCount: revisionStates.length,
     };
   });
 }

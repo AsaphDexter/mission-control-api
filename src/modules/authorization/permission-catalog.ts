@@ -45,6 +45,10 @@ export const PERMISSION_CATALOG = [
     description: "Archive learning resources.",
   },
   {
+    code: "resources.restore",
+    description: "Restore archived learning resources.",
+  },
+  {
     code: "resources.categories.manage",
     description: "Create, update and deactivate learning resource categories.",
   },
@@ -174,6 +178,7 @@ const ADMINISTRATOR_PERMISSIONS = [
   "resources.review",
   "resources.publish",
   "resources.archive",
+  "resources.restore",
   "resources.categories.manage",
 
   "challenges.read.all",
