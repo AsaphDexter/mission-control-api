@@ -90,6 +90,10 @@ export const PERMISSION_CATALOG = [
     code: "challenges.archive",
     description: "Archive QA challenges.",
   },
+  {
+    code: "challenges.categories.manage",
+    description: "Create, update and deactivate QA challenge categories.",
+  },
 
   {
     code: "submissions.create",
@@ -185,6 +189,7 @@ const ADMINISTRATOR_PERMISSIONS = [
   "challenges.review",
   "challenges.publish",
   "challenges.archive",
+  "challenges.categories.manage",
 
   "submissions.read.all",
   "submissions.evaluate",

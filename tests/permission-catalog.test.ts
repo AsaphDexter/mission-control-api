@@ -62,4 +62,12 @@ describe("RBAC permission catalogue", () => {
 
     expect(ROLE_PERMISSION_CODES.ADMINISTRATOR).toContain("resources.categories.manage");
   });
+
+  it("grants challenge category management only to Administrators", () => {
+    expect(ROLE_PERMISSION_CODES.LEARNER).not.toContain("challenges.categories.manage");
+
+    expect(ROLE_PERMISSION_CODES.CONTRIBUTOR).not.toContain("challenges.categories.manage");
+
+    expect(ROLE_PERMISSION_CODES.ADMINISTRATOR).toContain("challenges.categories.manage");
+  });
 });
