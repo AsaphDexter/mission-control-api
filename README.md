@@ -10,7 +10,9 @@ The API follows a **modular monolith architecture** and is actively under develo
 
 The platform foundation, authentication and authorisation capabilities, and the core Learning Resources lifecycle have been implemented.
 
-The Learning Resources module currently supports resource creation, retrieval, revision management, submission, review, approval, publication and archiving.
+The Learning Resources module supports resource creation, retrieval, revision management, submission, review, approval, publication, archiving and restoration.
+
+Resource restoration uses an audit-backed snapshot to recover each affected revision's previous status. Revisions that were already archived remain archived, and resources without valid restoration snapshots are rejected safely.
 
 The practical QA Challenge, Submission, Evaluation and Learning Progress APIs remain under development.
 
@@ -32,7 +34,6 @@ The practical QA Challenge, Submission, Evaluation and Learning Progress APIs re
 
 ### Planned Capabilities
 
-- Resource restoration and additional resource lifecycle administration.
 - Practical QA Challenge categories and revision workflows.
 - Learner challenge submissions and attempt management.
 - Submission evaluation, scoring and feedback.
@@ -150,20 +151,21 @@ The readiness endpoint checks database connectivity and returns HTTP 503 when th
 
 ### Learning Resources
 
-| Method | Endpoint                                              | Purpose                                        |
-| ------ | ----------------------------------------------------- | ---------------------------------------------- |
-| POST   | `/api/v1/resources`                                   | Create a resource and its first draft revision |
-| GET    | `/api/v1/resources`                                   | List published resources                       |
-| GET    | `/api/v1/resources/mine`                              | List the authenticated contributor's resources |
-| GET    | `/api/v1/resources/all`                               | List resources across owners                   |
-| GET    | `/api/v1/resources/review-queue`                      | List submissions awaiting review               |
-| GET    | `/api/v1/resources/:id`                               | Retrieve a resource subject to permissions     |
-| PATCH  | `/api/v1/resources/:id/revisions/:revisionId`         | Edit an eligible draft revision                |
-| POST   | `/api/v1/resources/:id/revisions`                     | Create a new draft revision                    |
-| POST   | `/api/v1/resources/:id/revisions/:revisionId/submit`  | Submit a revision for review                   |
-| POST   | `/api/v1/resources/:id/revisions/:revisionId/review`  | Approve a submission or request changes        |
-| POST   | `/api/v1/resources/:id/revisions/:revisionId/publish` | Publish an approved revision                   |
-| POST   | `/api/v1/resources/:id/archive`                       | Archive a resource and its revisions           |
+| Method | Endpoint                                              | Purpose                                                 |
+| ------ | ----------------------------------------------------- | ------------------------------------------------------- |
+| POST   | `/api/v1/resources`                                   | Create a resource and its first draft revision          |
+| GET    | `/api/v1/resources`                                   | List published resources                                |
+| GET    | `/api/v1/resources/mine`                              | List the authenticated contributor's resources          |
+| GET    | `/api/v1/resources/all`                               | List resources across owners                            |
+| GET    | `/api/v1/resources/review-queue`                      | List submissions awaiting review                        |
+| GET    | `/api/v1/resources/:id`                               | Retrieve a resource subject to permissions              |
+| PATCH  | `/api/v1/resources/:id/revisions/:revisionId`         | Edit an eligible draft revision                         |
+| POST   | `/api/v1/resources/:id/revisions`                     | Create a new draft revision                             |
+| POST   | `/api/v1/resources/:id/revisions/:revisionId/submit`  | Submit a revision for review                            |
+| POST   | `/api/v1/resources/:id/revisions/:revisionId/review`  | Approve a submission or request changes                 |
+| POST   | `/api/v1/resources/:id/revisions/:revisionId/publish` | Publish an approved revision                            |
+| POST   | `/api/v1/resources/:id/archive`                       | Archive a resource and its revisions                    |
+| POST   | `/api/v1/resources/:id/restore`                       | Restore an archived resource and its eligible revisions |
 
 Protected endpoints require authentication and the relevant permission.
 
