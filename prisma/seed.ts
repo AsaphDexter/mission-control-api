@@ -145,6 +145,7 @@ async function main(): Promise<void> {
       });
     },
     {
+      maxWait: 15_000,
       timeout: 30_000,
     },
   );
