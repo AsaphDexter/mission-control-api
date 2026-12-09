@@ -14,7 +14,9 @@ The Learning Resources module supports resource creation, retrieval, revision ma
 
 Resource restoration uses an audit-backed snapshot to recover each affected revision's previous status. Revisions that were already archived remain archived, and resources without valid restoration snapshots are rejected safely.
 
-The practical QA Challenge, Submission, Evaluation and Learning Progress APIs remain under development.
+The Challenge module now supports Challenge Category management and initial Challenge creation, including transactional creation of the first draft revision and audit logging.
+
+Challenge revision management, review, publication, learner submissions, evaluation and learning progress remain under development.
 
 ### Implemented Capabilities
 
@@ -29,12 +31,14 @@ The practical QA Challenge, Submission, Evaluation and Learning Progress APIs re
 | Resource revisions     | Draft editing, revision creation, submission, review decisions and approval                          |
 | Publication            | Publication of approved revisions and supersession of previous publications                          |
 | Archiving              | Soft archiving of resources and their revisions while retaining historical content                   |
+| Challenge categories   | Category creation, listing, retrieval, updating and deactivation                                     |
+| Challenge creation     | Transactional creation of challenges and their first draft revisions                                 |
 | Auditability           | Transactional audit events for important resource lifecycle operations                               |
 | Security and quality   | Password hashing, signed access tokens, rate limiting, dependency auditing, automated testing and CI |
 
 ### Planned Capabilities
 
-- Practical QA Challenge categories and revision workflows.
+- Challenge revision management, review and publication.
 - Learner challenge submissions and attempt management.
 - Submission evaluation, scoring and feedback.
 - Learning progress tracking and reporting.
@@ -148,6 +152,21 @@ The readiness endpoint checks database connectivity and returns HTTP 503 when th
 | GET    | `/api/v1/resource-categories`     | List categories                 |
 | GET    | `/api/v1/resource-categories/:id` | Retrieve a category             |
 | PATCH  | `/api/v1/resource-categories/:id` | Update or deactivate a category |
+
+### Challenge Categories
+
+| Method | Endpoint                           | Purpose                         |
+| ------ | ---------------------------------- | ------------------------------- |
+| POST   | `/api/v1/challenge-categories`     | Create a challenge category     |
+| GET    | `/api/v1/challenge-categories`     | List challenge categories       |
+| GET    | `/api/v1/challenge-categories/:id` | Retrieve a challenge category   |
+| PATCH  | `/api/v1/challenge-categories/:id` | Update or deactivate a category |
+
+### Challenges
+
+| Method | Endpoint             | Purpose                                         |
+| ------ | -------------------- | ----------------------------------------------- |
+| POST   | `/api/v1/challenges` | Create a challenge and its first draft revision |
 
 ### Learning Resources
 
