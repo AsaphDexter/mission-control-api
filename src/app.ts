@@ -9,6 +9,7 @@ import type { PasswordResetEmailSender } from "./modules/auth/password-reset-req
 import { registerAuthorization } from "./plugins/authorization.plugin.js";
 import { resourceCategoryRoutes } from "./modules/resources/category.routes.js";
 import { challengeCategoryRoutes } from "./modules/challenges/category.routes.js";
+import { challengeRoutes } from "./modules/challenges/challenge.routes.js";
 import { resourceRoutes } from "./modules/resources/resource.routes.js";
 
 type AppOptions = Pick<FastifyServerOptions, "logger"> & {
@@ -54,6 +55,7 @@ export function buildApp(options: AppOptions) {
   });
   app.register(resourceCategoryRoutes);
   app.register(challengeCategoryRoutes);
+  app.register(challengeRoutes);
   app.register(resourceRoutes);
 
   return app;

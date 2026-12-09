@@ -1,0 +1,510 @@
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { PrismaClient } from "../src/generated/prisma/client.js";
+import { buildApp } from "../src/app.js";
+import { createAccessToken } from "../src/modules/auth/security/access-token.js";
+
+const TEST_USER_ID = "8e1c9c0a-3d24-4a77-a1b3-123456789abc";
+const TEST_SESSION_ID = "f13c9c0a-3d24-4a77-a1b3-123456789abc";
+const CATEGORY_ID = "3e1c9c0a-3d24-4a77-a1b3-123456789abc";
+const CHALLENGE_ID = "5e1c9c0a-3d24-4a77-a1b3-123456789abc";
+const REVISION_ID = "6e1c9c0a-3d24-4a77-a1b3-123456789abc";
+
+const TEST_JWT_KEY = Buffer.alloc(32, 0x73);
+const TEST_JWT_SECRET = TEST_JWT_KEY.toString("base64url");
+
+const CREATED_AT = new Date("2026-12-01T10:00:00.000Z");
+
+const findUser = vi.fn();
+const findActiveSessionToken = vi.fn();
+const findRolePermissions = vi.fn();
+
+const findActiveCategory = vi.fn();
+const createChallengeRecord = vi.fn();
+const createChallengeRevisionRecord = vi.fn();
+const createAuditRecord = vi.fn();
+const runTransaction = vi.fn();
+const disconnect = vi.fn();
+
+const CATEGORY = {
+  id: CATEGORY_ID,
+  name: "API Testing",
+  slug: "api-testing",
+};
+
+const CHALLENGE = {
+  id: CHALLENGE_ID,
+  created_by: TEST_USER_ID,
+  created_at: CREATED_AT,
+  updated_at: CREATED_AT,
+  archived_at: null,
+};
+
+const REVISION = {
+  id: REVISION_ID,
+  challenge_id: CHALLENGE_ID,
+  revision_number: 1,
+  category_id: CATEGORY_ID,
+  title: "Test a REST API",
+  description: "Assess your ability to test a REST API.",
+  instructions: "Design and execute a set of API tests.",
+  challenge_type: "API_ASSERTION",
+  difficulty: "INTERMEDIATE",
+  maximum_score: 100,
+  passing_score: 70,
+  maximum_attempts: 3,
+  learning_objectives: [
+    "Identify API validation requirements",
+    "Design positive and negative tests",
+  ],
+  status: "DRAFT",
+  created_by: TEST_USER_ID,
+  submitted_at: null,
+  published_at: null,
+  created_at: CREATED_AT,
+  updated_at: CREATED_AT,
+  category: CATEGORY,
+};
+
+const VALID_PAYLOAD = {
+  categoryId: CATEGORY_ID,
+  title: "Test a REST API",
+  description: "Assess your ability to test a REST API.",
+  instructions: "Design and execute a set of API tests.",
+  challengeType: "API_ASSERTION",
+  difficulty: "INTERMEDIATE",
+  maximumScore: 100,
+  passingScore: 70,
+  learningObjectives: [
+    "Identify API validation requirements",
+    "Design positive and negative tests",
+  ],
+};
+
+function activeUser(role = "CONTRIBUTOR") {
+  return {
+    id: TEST_USER_ID,
+    email: "contributor@example.com",
+    first_name: "Amina",
+    last_name: "Okafor",
+    display_name: "Amina",
+    status: "ACTIVE",
+    auth_version: 1,
+    email_verified_at: CREATED_AT,
+    user_roles: [
+      {
+        role: {
+          code: role,
+        },
+      },
+    ],
+  };
+}
+
+const transactionClient = {
+  challengeCategory: {
+    findFirst: findActiveCategory,
+  },
+  challenge: {
+    create: createChallengeRecord,
+  },
+  challengeRevision: {
+    create: createChallengeRevisionRecord,
+  },
+  auditLog: {
+    create: createAuditRecord,
+  },
+};
+
+const prismaMock = {
+  user: {
+    findUnique: findUser,
+  },
+  refreshToken: {
+    findFirst: findActiveSessionToken,
+  },
+  rolePermission: {
+    findMany: findRolePermissions,
+  },
+  $transaction: runTransaction,
+  $disconnect: disconnect,
+} as unknown as PrismaClient;
+
+let previousJwtSecret: string | undefined;
+
+describe("Challenge HTTP routes", () => {
+  let app: ReturnType<typeof buildApp>;
+
+  beforeAll(() => {
+    previousJwtSecret = process.env.JWT_ACCESS_SECRET;
+    process.env.JWT_ACCESS_SECRET = TEST_JWT_SECRET;
+  });
+
+  afterAll(() => {
+    if (previousJwtSecret === undefined) {
+      delete process.env.JWT_ACCESS_SECRET;
+    } else {
+      process.env.JWT_ACCESS_SECRET = previousJwtSecret;
+    }
+  });
+
+  beforeEach(() => {
+    process.env.JWT_ACCESS_SECRET = TEST_JWT_SECRET;
+
+    findUser.mockReset().mockResolvedValue(activeUser());
+
+    findActiveSessionToken.mockReset().mockResolvedValue({
+      id: "test-refresh-token-id",
+    });
+
+    findRolePermissions.mockReset().mockResolvedValue([]);
+
+    findActiveCategory.mockReset().mockResolvedValue(CATEGORY);
+    createChallengeRecord.mockReset().mockResolvedValue(CHALLENGE);
+    createChallengeRevisionRecord.mockReset().mockResolvedValue(REVISION);
+    createAuditRecord.mockReset().mockResolvedValue({
+      id: "audit-001",
+    });
+
+    runTransaction
+      .mockReset()
+      .mockImplementation(
+        async (callback: (transaction: typeof transactionClient) => Promise<unknown>) =>
+          callback(transactionClient),
+      );
+
+    disconnect.mockReset().mockResolvedValue(undefined);
+
+    app = buildApp({
+      logger: false,
+      prisma: prismaMock,
+    });
+  });
+
+  afterEach(async () => {
+    await app.close();
+  });
+
+  async function makeAccessToken(): Promise<string> {
+    return createAccessToken(TEST_USER_ID, 1, TEST_SESSION_ID);
+  }
+
+  function grantPermissions(...codes: string[]): void {
+    findRolePermissions.mockResolvedValue(
+      codes.map((code) => ({
+        permission: {
+          code,
+        },
+      })),
+    );
+  }
+
+  function expectError(
+    response: {
+      statusCode: number;
+      json: () => {
+        error: {
+          code: string;
+          requestId: string;
+        };
+      };
+    },
+    statusCode: number,
+    code: string,
+  ): void {
+    expect(response.statusCode).toBe(statusCode);
+    expect(response.json()).toMatchObject({
+      error: {
+        code,
+        requestId: expect.any(String),
+      },
+    });
+  }
+
+  it("rejects unauthenticated challenge creation with HTTP 401", async () => {
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/v1/challenges",
+      payload: VALID_PAYLOAD,
+    });
+
+    expect(response.statusCode).toBe(401);
+    expect(runTransaction).not.toHaveBeenCalled();
+  });
+
+  it("rejects challenge creation without challenges.create permission", async () => {
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/v1/challenges",
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+      payload: VALID_PAYLOAD,
+    });
+
+    expectError(response, 403, "FORBIDDEN");
+    expect(runTransaction).not.toHaveBeenCalled();
+  });
+
+  it("rejects a learner without challenge creation permission", async () => {
+    findUser.mockResolvedValue(activeUser("LEARNER"));
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/v1/challenges",
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+      payload: VALID_PAYLOAD,
+    });
+
+    expectError(response, 403, "FORBIDDEN");
+    expect(runTransaction).not.toHaveBeenCalled();
+  });
+
+  it("creates a challenge and its first draft revision for an authorised contributor", async () => {
+    grantPermissions("challenges.create");
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/v1/challenges",
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+      payload: VALID_PAYLOAD,
+    });
+
+    expect(response.statusCode).toBe(201);
+
+    expect(response.json()).toMatchObject({
+      data: {
+        challenge: {
+          id: CHALLENGE_ID,
+          createdAt: CREATED_AT.toISOString(),
+          updatedAt: CREATED_AT.toISOString(),
+          archivedAt: null,
+          revision: {
+            id: REVISION_ID,
+            revisionNumber: 1,
+            category: {
+              id: CATEGORY_ID,
+              name: "API Testing",
+              slug: "api-testing",
+            },
+            title: VALID_PAYLOAD.title,
+            description: VALID_PAYLOAD.description,
+            instructions: VALID_PAYLOAD.instructions,
+            challengeType: "API_ASSERTION",
+            difficulty: "INTERMEDIATE",
+            maximumScore: 100,
+            passingScore: 70,
+            maximumAttempts: 3,
+            learningObjectives: VALID_PAYLOAD.learningObjectives,
+            status: "DRAFT",
+            createdAt: CREATED_AT.toISOString(),
+            updatedAt: CREATED_AT.toISOString(),
+          },
+        },
+      },
+      meta: {
+        requestId: expect.any(String),
+      },
+    });
+
+    expect(runTransaction).toHaveBeenCalledOnce();
+    expect(findActiveCategory).toHaveBeenCalledOnce();
+    expect(createChallengeRecord).toHaveBeenCalledOnce();
+    expect(createChallengeRevisionRecord).toHaveBeenCalledOnce();
+    expect(createAuditRecord).toHaveBeenCalledOnce();
+  });
+
+  it("allows an authorised administrator to create a challenge", async () => {
+    findUser.mockResolvedValue(activeUser("ADMINISTRATOR"));
+    grantPermissions("challenges.create");
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/v1/challenges",
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+      payload: VALID_PAYLOAD,
+    });
+
+    expect(response.statusCode).toBe(201);
+  });
+
+  it("returns HTTP 400 for a malformed category UUID", async () => {
+    grantPermissions("challenges.create");
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/v1/challenges",
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+      payload: {
+        ...VALID_PAYLOAD,
+        categoryId: "not-a-uuid",
+      },
+    });
+
+    expectError(response, 400, "VALIDATION_ERROR");
+    expect(runTransaction).not.toHaveBeenCalled();
+  });
+
+  it("rejects an unsupported challenge type", async () => {
+    grantPermissions("challenges.create");
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/v1/challenges",
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+      payload: {
+        ...VALID_PAYLOAD,
+        challengeType: "UNSUPPORTED_TYPE",
+      },
+    });
+
+    expectError(response, 400, "VALIDATION_ERROR");
+    expect(runTransaction).not.toHaveBeenCalled();
+  });
+
+  it("rejects an unsupported difficulty level", async () => {
+    grantPermissions("challenges.create");
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/v1/challenges",
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+      payload: {
+        ...VALID_PAYLOAD,
+        difficulty: "NOVICE",
+      },
+    });
+
+    expectError(response, 400, "VALIDATION_ERROR");
+    expect(runTransaction).not.toHaveBeenCalled();
+  });
+
+  it("rejects unknown request properties", async () => {
+    grantPermissions("challenges.create");
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/v1/challenges",
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+      payload: {
+        ...VALID_PAYLOAD,
+        createdBy: "another-user",
+      },
+    });
+
+    expectError(response, 400, "VALIDATION_ERROR");
+    expect(runTransaction).not.toHaveBeenCalled();
+  });
+
+  it("rejects an empty learning objectives list at the HTTP boundary", async () => {
+    grantPermissions("challenges.create");
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/v1/challenges",
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+      payload: {
+        ...VALID_PAYLOAD,
+        learningObjectives: [],
+      },
+    });
+
+    expectError(response, 400, "VALIDATION_ERROR");
+    expect(runTransaction).not.toHaveBeenCalled();
+  });
+
+  it("returns HTTP 400 when score precision exceeds two decimal places", async () => {
+    grantPermissions("challenges.create");
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/v1/challenges",
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+      payload: {
+        ...VALID_PAYLOAD,
+        maximumScore: 100.001,
+      },
+    });
+
+    expectError(response, 400, "VALIDATION_ERROR");
+    expect(runTransaction).not.toHaveBeenCalled();
+  });
+
+  it("returns HTTP 422 when the selected category does not exist or is inactive", async () => {
+    grantPermissions("challenges.create");
+    findActiveCategory.mockResolvedValue(null);
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/v1/challenges",
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+      payload: VALID_PAYLOAD,
+    });
+
+    expectError(response, 422, "CHALLENGE_CATEGORY_UNAVAILABLE");
+    expect(createChallengeRecord).not.toHaveBeenCalled();
+    expect(createChallengeRevisionRecord).not.toHaveBeenCalled();
+    expect(createAuditRecord).not.toHaveBeenCalled();
+  });
+
+  it("returns HTTP 500 when the creation transaction fails", async () => {
+    grantPermissions("challenges.create");
+
+    runTransaction.mockRejectedValue(new Error("Database unavailable."));
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/v1/challenges",
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+      payload: VALID_PAYLOAD,
+    });
+
+    expectError(response, 500, "INTERNAL_SERVER_ERROR");
+  });
+});

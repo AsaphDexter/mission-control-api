@@ -1,0 +1,81 @@
+const UUID_PATTERN =
+  "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$";
+
+export const createChallengeSchema = {
+  body: {
+    type: "object",
+    additionalProperties: false,
+    required: [
+      "categoryId",
+      "title",
+      "description",
+      "instructions",
+      "challengeType",
+      "difficulty",
+      "maximumScore",
+      "passingScore",
+      "learningObjectives",
+    ],
+    properties: {
+      categoryId: {
+        type: "string",
+        pattern: UUID_PATTERN,
+      },
+      title: {
+        type: "string",
+        minLength: 1,
+        maxLength: 200,
+      },
+      description: {
+        type: "string",
+        minLength: 1,
+      },
+      instructions: {
+        type: "string",
+        minLength: 1,
+      },
+      challengeType: {
+        type: "string",
+        enum: [
+          "MULTIPLE_CHOICE",
+          "TRUE_FALSE",
+          "SHORT_ANSWER",
+          "API_ASSERTION",
+          "SQL_EXERCISE",
+          "TEST_CASE_DESIGN",
+          "TEST_PLAN",
+          "BUG_REPORT",
+          "AUTOMATION_ASSIGNMENT",
+          "EXPLORATORY_REPORT",
+        ],
+      },
+      difficulty: {
+        type: "string",
+        enum: ["BEGINNER", "INTERMEDIATE", "ADVANCED", "EXPERT"],
+      },
+      maximumScore: {
+        type: "number",
+        minimum: 0,
+        maximum: 999999.99,
+      },
+      passingScore: {
+        type: "number",
+        minimum: 0,
+        maximum: 999999.99,
+      },
+      maximumAttempts: {
+        type: "integer",
+        minimum: 1,
+        maximum: 2147483647,
+      },
+      learningObjectives: {
+        type: "array",
+        minItems: 1,
+        items: {
+          type: "string",
+          minLength: 1,
+        },
+      },
+    },
+  },
+} as const;
