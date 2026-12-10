@@ -23,6 +23,11 @@ const findActiveCategory = vi.fn();
 const createChallengeRecord = vi.fn();
 const createChallengeRevisionRecord = vi.fn();
 const createAuditRecord = vi.fn();
+const findChallengeForRead = vi.fn();
+const findChallengeForUpdate = vi.fn();
+const findRevisionForUpdate = vi.fn();
+const updateRevisionRecord = vi.fn();
+const findUpdatedRevision = vi.fn();
 const runTransaction = vi.fn();
 const disconnect = vi.fn();
 
@@ -66,6 +71,22 @@ const REVISION = {
   category: CATEGORY,
 };
 
+const OTHER_USER_ID = "9e1c9c0a-3d24-4a77-a1b3-123456789abc";
+const PUBLISHED_REVISION_ID = "7e1c9c0a-3d24-4a77-a1b3-123456789abc";
+
+const PUBLISHED_REVISION = {
+  ...REVISION,
+  id: PUBLISHED_REVISION_ID,
+  revision_number: 2,
+  status: "PUBLISHED",
+  published_at: CREATED_AT,
+};
+
+const CHALLENGE_WITH_REVISIONS = {
+  ...CHALLENGE,
+  revisions: [REVISION, PUBLISHED_REVISION],
+};
+
 const VALID_PAYLOAD = {
   categoryId: CATEGORY_ID,
   title: "Test a REST API",
@@ -107,9 +128,13 @@ const transactionClient = {
   },
   challenge: {
     create: createChallengeRecord,
+    findUnique: findChallengeForUpdate,
   },
   challengeRevision: {
     create: createChallengeRevisionRecord,
+    findFirst: findRevisionForUpdate,
+    updateMany: updateRevisionRecord,
+    findUnique: findUpdatedRevision,
   },
   auditLog: {
     create: createAuditRecord,
@@ -125,6 +150,9 @@ const prismaMock = {
   },
   rolePermission: {
     findMany: findRolePermissions,
+  },
+  challenge: {
+    findUnique: findChallengeForRead,
   },
   $transaction: runTransaction,
   $disconnect: disconnect,
@@ -164,6 +192,14 @@ describe("Challenge HTTP routes", () => {
     createChallengeRevisionRecord.mockReset().mockResolvedValue(REVISION);
     createAuditRecord.mockReset().mockResolvedValue({
       id: "audit-001",
+    });
+    findChallengeForRead.mockReset().mockResolvedValue(CHALLENGE_WITH_REVISIONS);
+    findChallengeForUpdate.mockReset().mockResolvedValue(CHALLENGE);
+    findRevisionForUpdate.mockReset().mockResolvedValue(REVISION);
+    updateRevisionRecord.mockReset().mockResolvedValue({ count: 1 });
+    findUpdatedRevision.mockReset().mockResolvedValue({
+      ...REVISION,
+      title: "Updated REST API challenge",
     });
 
     runTransaction
@@ -506,5 +542,279 @@ describe("Challenge HTTP routes", () => {
     });
 
     expectError(response, 500, "INTERNAL_SERVER_ERROR");
+  });
+
+  it("rejects unauthenticated challenge retrieval with HTTP 401", async () => {
+    const response = await app.inject({
+      method: "GET",
+      url: `/api/v1/challenges/${CHALLENGE_ID}`,
+    });
+
+    expect(response.statusCode).toBe(401);
+    expect(findChallengeForRead).not.toHaveBeenCalled();
+  });
+
+  it("rejects challenge retrieval without a read permission", async () => {
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "GET",
+      url: `/api/v1/challenges/${CHALLENGE_ID}`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expectError(response, 403, "FORBIDDEN");
+    expect(findChallengeForRead).not.toHaveBeenCalled();
+  });
+
+  it("returns only published revisions to a reader without own or all access", async () => {
+    grantPermissions("challenges.read.published");
+
+    findChallengeForRead.mockResolvedValue({
+      ...CHALLENGE_WITH_REVISIONS,
+      created_by: OTHER_USER_ID,
+    });
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "GET",
+      url: `/api/v1/challenges/${CHALLENGE_ID}`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+
+    expect(response.json()).toMatchObject({
+      data: {
+        challenge: {
+          id: CHALLENGE_ID,
+          revisions: [
+            {
+              id: PUBLISHED_REVISION_ID,
+              revisionNumber: 2,
+              status: "PUBLISHED",
+            },
+          ],
+        },
+      },
+      meta: {
+        requestId: expect.any(String),
+      },
+    });
+
+    expect(findChallengeForRead).toHaveBeenCalledOnce();
+  });
+
+  it("returns all revisions to the challenge owner with own-read permission", async () => {
+    grantPermissions("challenges.read.published", "challenges.read.own");
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "GET",
+      url: `/api/v1/challenges/${CHALLENGE_ID}`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+
+    expect(response.json()).toMatchObject({
+      data: {
+        challenge: {
+          id: CHALLENGE_ID,
+          revisions: [
+            {
+              id: REVISION_ID,
+              status: "DRAFT",
+            },
+            {
+              id: PUBLISHED_REVISION_ID,
+              status: "PUBLISHED",
+            },
+          ],
+        },
+      },
+    });
+  });
+
+  it("returns HTTP 404 when the requested challenge does not exist", async () => {
+    grantPermissions("challenges.read.published");
+    findChallengeForRead.mockResolvedValue(null);
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "GET",
+      url: `/api/v1/challenges/${CHALLENGE_ID}`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expectError(response, 404, "CHALLENGE_NOT_FOUND");
+  });
+
+  it("returns HTTP 400 for a malformed challenge ID", async () => {
+    grantPermissions("challenges.read.published");
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/api/v1/challenges/not-a-uuid",
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expectError(response, 400, "VALIDATION_ERROR");
+    expect(findChallengeForRead).not.toHaveBeenCalled();
+  });
+
+  it("rejects unauthenticated challenge revision updates with HTTP 401", async () => {
+    const response = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/challenges/${CHALLENGE_ID}/revisions/${REVISION_ID}`,
+      payload: {
+        title: "Updated REST API challenge",
+      },
+    });
+
+    expect(response.statusCode).toBe(401);
+    expect(runTransaction).not.toHaveBeenCalled();
+  });
+
+  it("rejects challenge revision updates without update permission", async () => {
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/challenges/${CHALLENGE_ID}/revisions/${REVISION_ID}`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+      payload: {
+        title: "Updated REST API challenge",
+      },
+    });
+
+    expectError(response, 403, "FORBIDDEN");
+    expect(runTransaction).not.toHaveBeenCalled();
+  });
+
+  it("updates an owned draft revision for an authorised contributor", async () => {
+    grantPermissions("challenges.update.own");
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/challenges/${CHALLENGE_ID}/revisions/${REVISION_ID}`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+      payload: {
+        title: "Updated REST API challenge",
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+
+    expect(response.json()).toMatchObject({
+      data: {
+        revision: {
+          id: REVISION_ID,
+          challengeId: CHALLENGE_ID,
+          revisionNumber: 1,
+          title: "Updated REST API challenge",
+          status: "DRAFT",
+        },
+      },
+      meta: {
+        requestId: expect.any(String),
+      },
+    });
+
+    expect(runTransaction).toHaveBeenCalledOnce();
+    expect(findChallengeForUpdate).toHaveBeenCalledOnce();
+    expect(findRevisionForUpdate).toHaveBeenCalledOnce();
+    expect(updateRevisionRecord).toHaveBeenCalledOnce();
+    expect(createAuditRecord).toHaveBeenCalledOnce();
+  });
+
+  it("returns HTTP 404 when the contributor does not own the challenge", async () => {
+    grantPermissions("challenges.update.own");
+
+    findChallengeForUpdate.mockResolvedValue({
+      ...CHALLENGE,
+      created_by: OTHER_USER_ID,
+    });
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/challenges/${CHALLENGE_ID}/revisions/${REVISION_ID}`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+      payload: {
+        title: "Unauthorised change",
+      },
+    });
+
+    expectError(response, 404, "CHALLENGE_REVISION_NOT_FOUND");
+    expect(updateRevisionRecord).not.toHaveBeenCalled();
+    expect(createAuditRecord).not.toHaveBeenCalled();
+  });
+
+  it("returns HTTP 409 when attempting to update an archived challenge", async () => {
+    grantPermissions("challenges.update.own");
+
+    findChallengeForUpdate.mockResolvedValue({
+      ...CHALLENGE,
+      archived_at: CREATED_AT,
+    });
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/challenges/${CHALLENGE_ID}/revisions/${REVISION_ID}`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+      payload: {
+        title: "Attempted update",
+      },
+    });
+
+    expectError(response, 409, "CHALLENGE_REVISION_CONFLICT");
+    expect(updateRevisionRecord).not.toHaveBeenCalled();
+  });
+
+  it("rejects an empty challenge revision update payload", async () => {
+    grantPermissions("challenges.update.own");
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/challenges/${CHALLENGE_ID}/revisions/${REVISION_ID}`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+      payload: {},
+    });
+
+    expectError(response, 400, "VALIDATION_ERROR");
+    expect(runTransaction).not.toHaveBeenCalled();
   });
 });

@@ -3,9 +3,14 @@ import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 
 import { getPrismaClient } from "../../src/lib/prisma.js";
-import { ChallengeCategoryUnavailableError } from "../../src/modules/challenges/challenge.errors.js";
+import {
+  ChallengeCategoryUnavailableError,
+  ChallengeNotFoundError,
+} from "../../src/modules/challenges/challenge.errors.js";
 import {
   createChallenge,
+  getChallengeById,
+  updateChallengeRevision,
   type CreateChallengeInput,
 } from "../../src/modules/challenges/challenge.service.js";
 
@@ -151,7 +156,22 @@ function createContext(requestId = `challenge-integration-${randomUUID()}`) {
   };
 }
 
-describe("PostgreSQL challenge creation", () => {
+async function createIntegrationChallenge(categoryId: string) {
+  const result = await createChallenge(
+    {
+      ...INPUT,
+      categoryId,
+    },
+    createContext(),
+    dependencies,
+  );
+
+  createdChallengeIds.push(result.challenge.id);
+
+  return result;
+}
+
+describe("PostgreSQL challenge operations", () => {
   it("persists a challenge, its first draft revision and its audit event", async () => {
     const category = await createCategory();
     const requestId = `challenge-integration-${randomUUID()}`;
@@ -358,5 +378,182 @@ describe("PostgreSQL challenge creation", () => {
 
     expect(challengeCountAfter).toBe(challengeCountBefore);
     expect(revisionCountAfter).toBe(revisionCountBefore);
+  });
+
+  it("allows the owner to retrieve draft revisions but hides unpublished challenges from other readers", async () => {
+    const category = await createCategory();
+    const created = await createIntegrationChallenge(category.id);
+
+    const ownerResult = await getChallengeById(
+      created.challenge.id,
+      {
+        userId: integrationUserId,
+        canReadOwn: true,
+        canReadAll: false,
+      },
+      dependencies,
+    );
+
+    expect(ownerResult.revisions).toHaveLength(1);
+    expect(ownerResult.revisions[0]).toMatchObject({
+      id: created.revision.id,
+      revision_number: 1,
+      status: "DRAFT",
+      title: INPUT.title,
+    });
+
+    await expect(
+      getChallengeById(
+        created.challenge.id,
+        {
+          userId: randomUUID(),
+          canReadOwn: false,
+          canReadAll: false,
+        },
+        dependencies,
+      ),
+    ).rejects.toBeInstanceOf(ChallengeNotFoundError);
+  });
+
+  it("persists a draft revision update together with its audit event", async () => {
+    const category = await createCategory();
+    const created = await createIntegrationChallenge(category.id);
+    const requestId = `challenge-revision-update-${randomUUID()}`;
+    const updatedTitle = "Updated REST API testing challenge";
+
+    const result = await updateChallengeRevision(
+      created.challenge.id,
+      created.revision.id,
+      {
+        title: updatedTitle,
+      },
+      createContext(requestId),
+      dependencies,
+    );
+
+    expect(result).toMatchObject({
+      id: created.revision.id,
+      challenge_id: created.challenge.id,
+      title: updatedTitle,
+      status: "DRAFT",
+    });
+
+    const persistedRevision = await prisma.challengeRevision.findUnique({
+      where: {
+        id: created.revision.id,
+      },
+    });
+
+    expect(persistedRevision).toMatchObject({
+      id: created.revision.id,
+      challenge_id: created.challenge.id,
+      title: updatedTitle,
+      status: "DRAFT",
+    });
+
+    const auditEvent = await prisma.auditLog.findFirst({
+      where: {
+        request_id: requestId,
+        entity_type: "CHALLENGE_REVISION",
+        entity_id: created.revision.id,
+        action: "CHALLENGE_REVISION_UPDATED",
+      },
+    });
+
+    expect(auditEvent).not.toBeNull();
+
+    expect(auditEvent).toMatchObject({
+      actor_user_id: integrationUserId,
+      actor_role_snapshot: "CONTRIBUTOR",
+      action: "CHALLENGE_REVISION_UPDATED",
+      entity_type: "CHALLENGE_REVISION",
+      entity_id: created.revision.id,
+      request_id: requestId,
+    });
+
+    expect(auditEvent?.after_data).toMatchObject({
+      title: updatedTitle,
+      status: "DRAFT",
+    });
+  });
+
+  it("resets a changes-requested revision to draft and clears its submission timestamp", async () => {
+    const category = await createCategory();
+    const created = await createIntegrationChallenge(category.id);
+
+    const submittedAt = new Date("2026-12-05T10:00:00.000Z");
+
+    await prisma.challengeRevision.update({
+      where: {
+        id: created.revision.id,
+      },
+      data: {
+        status: "CHANGES_REQUESTED",
+        submitted_at: submittedAt,
+      },
+    });
+
+    const result = await updateChallengeRevision(
+      created.challenge.id,
+      created.revision.id,
+      {
+        title: "Updated after review feedback",
+      },
+      createContext(),
+      dependencies,
+    );
+
+    expect(result).toMatchObject({
+      id: created.revision.id,
+      title: "Updated after review feedback",
+      status: "DRAFT",
+      submitted_at: null,
+    });
+
+    const persistedRevision = await prisma.challengeRevision.findUnique({
+      where: {
+        id: created.revision.id,
+      },
+    });
+
+    expect(persistedRevision).toMatchObject({
+      title: "Updated after review feedback",
+      status: "DRAFT",
+      submitted_at: null,
+    });
+  });
+
+  it("rolls back a revision update when audit persistence fails", async () => {
+    const category = await createCategory();
+    const created = await createIntegrationChallenge(category.id);
+
+    const originalTitle = created.revision.title;
+
+    // audit_logs.request_id is VARCHAR(100).
+    // This deliberately invalid value causes the audit insert to fail
+    // after the revision update has occurred inside the transaction.
+    const invalidRequestId = "r".repeat(101);
+
+    await expect(
+      updateChallengeRevision(
+        created.challenge.id,
+        created.revision.id,
+        {
+          title: "This update must be rolled back",
+        },
+        createContext(invalidRequestId),
+        dependencies,
+      ),
+    ).rejects.toThrow();
+
+    const persistedRevision = await prisma.challengeRevision.findUnique({
+      where: {
+        id: created.revision.id,
+      },
+    });
+
+    expect(persistedRevision).not.toBeNull();
+    expect(persistedRevision?.title).toBe(originalTitle);
+    expect(persistedRevision?.status).toBe("DRAFT");
   });
 });

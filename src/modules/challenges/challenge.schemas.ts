@@ -79,3 +79,101 @@ export const createChallengeSchema = {
     },
   },
 } as const;
+
+export const challengeIdSchema = {
+  params: {
+    type: "object",
+    additionalProperties: false,
+    required: ["id"],
+    properties: {
+      id: {
+        type: "string",
+        pattern: UUID_PATTERN,
+      },
+    },
+  },
+} as const;
+
+export const updateChallengeRevisionSchema = {
+  params: {
+    type: "object",
+    additionalProperties: false,
+    required: ["id", "revisionId"],
+    properties: {
+      id: {
+        type: "string",
+        pattern: UUID_PATTERN,
+      },
+      revisionId: {
+        type: "string",
+        pattern: UUID_PATTERN,
+      },
+    },
+  },
+  body: {
+    type: "object",
+    additionalProperties: false,
+    minProperties: 1,
+    properties: {
+      categoryId: {
+        type: "string",
+        pattern: UUID_PATTERN,
+      },
+      title: {
+        type: "string",
+        minLength: 1,
+        maxLength: 200,
+      },
+      description: {
+        type: "string",
+        minLength: 1,
+      },
+      instructions: {
+        type: "string",
+        minLength: 1,
+      },
+      challengeType: {
+        type: "string",
+        enum: [
+          "MULTIPLE_CHOICE",
+          "TRUE_FALSE",
+          "SHORT_ANSWER",
+          "API_ASSERTION",
+          "SQL_EXERCISE",
+          "TEST_CASE_DESIGN",
+          "TEST_PLAN",
+          "BUG_REPORT",
+          "AUTOMATION_ASSIGNMENT",
+          "EXPLORATORY_REPORT",
+        ],
+      },
+      difficulty: {
+        type: "string",
+        enum: ["BEGINNER", "INTERMEDIATE", "ADVANCED", "EXPERT"],
+      },
+      maximumScore: {
+        type: "number",
+        minimum: 0,
+        maximum: 999999.99,
+      },
+      passingScore: {
+        type: "number",
+        minimum: 0,
+        maximum: 999999.99,
+      },
+      maximumAttempts: {
+        type: "integer",
+        minimum: 1,
+        maximum: 2147483647,
+      },
+      learningObjectives: {
+        type: "array",
+        minItems: 1,
+        items: {
+          type: "string",
+          minLength: 1,
+        },
+      },
+    },
+  },
+} as const;

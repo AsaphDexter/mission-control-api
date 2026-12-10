@@ -1,6 +1,9 @@
-import type { PrismaClient } from "../../generated/prisma/client.js";
+import type { Prisma, PrismaClient } from "../../generated/prisma/client.js";
 import {
   ChallengeCategoryUnavailableError,
+  ChallengeNotFoundError,
+  ChallengeRevisionConflictError,
+  ChallengeRevisionNotFoundError,
   InvalidChallengeInputError,
 } from "./challenge.errors.js";
 
@@ -39,6 +42,25 @@ export interface CreateChallengeContext {
 
 export interface ChallengeServiceDependencies {
   prisma: PrismaClient;
+}
+
+export interface UpdateChallengeRevisionInput {
+  categoryId?: string;
+  title?: string;
+  description?: string;
+  instructions?: string;
+  challengeType?: ChallengeTypeValue;
+  difficulty?: DifficultyLevelValue;
+  maximumScore?: number;
+  passingScore?: number;
+  maximumAttempts?: number;
+  learningObjectives?: string[];
+}
+
+export interface ChallengeReadContext {
+  userId: string;
+  canReadOwn: boolean;
+  canReadAll: boolean;
 }
 
 const MAXIMUM_SCORE_LIMIT = 999999.99;
@@ -200,5 +222,327 @@ export async function createChallenge(
       challenge,
       revision,
     };
+  });
+}
+
+export async function getChallengeById(
+  challengeId: string,
+  context: ChallengeReadContext,
+  dependencies: ChallengeServiceDependencies,
+) {
+  const challenge = await dependencies.prisma.challenge.findUnique({
+    where: {
+      id: challengeId,
+    },
+    select: {
+      id: true,
+      created_by: true,
+      created_at: true,
+      updated_at: true,
+      archived_at: true,
+      revisions: {
+        orderBy: {
+          revision_number: "desc",
+        },
+        select: {
+          id: true,
+          revision_number: true,
+          category_id: true,
+          title: true,
+          description: true,
+          instructions: true,
+          challenge_type: true,
+          difficulty: true,
+          maximum_score: true,
+          passing_score: true,
+          maximum_attempts: true,
+          learning_objectives: true,
+          status: true,
+          submitted_at: true,
+          published_at: true,
+          created_at: true,
+          updated_at: true,
+          category: {
+            select: {
+              id: true,
+              name: true,
+              slug: true,
+            },
+          },
+        },
+      },
+    },
+  });
+
+  if (!challenge) {
+    throw new ChallengeNotFoundError();
+  }
+
+  const canReadUnpublished =
+    context.canReadAll || (context.canReadOwn && context.userId === challenge.created_by);
+
+  if (challenge.archived_at !== null && !canReadUnpublished) {
+    throw new ChallengeNotFoundError();
+  }
+
+  const visibleRevisions = canReadUnpublished
+    ? challenge.revisions
+    : challenge.revisions.filter((revision) => revision.status === "PUBLISHED");
+
+  if (visibleRevisions.length === 0) {
+    throw new ChallengeNotFoundError();
+  }
+
+  return {
+    ...challenge,
+    revisions: visibleRevisions,
+  };
+}
+
+export async function updateChallengeRevision(
+  challengeId: string,
+  revisionId: string,
+  input: UpdateChallengeRevisionInput,
+  context: CreateChallengeContext,
+  dependencies: ChallengeServiceDependencies,
+) {
+  const hasChanges = Object.values(input).some((value) => value !== undefined);
+
+  if (!hasChanges) {
+    throw new InvalidChallengeInputError("At least one challenge revision field must be provided.");
+  }
+
+  const title =
+    input.title === undefined
+      ? undefined
+      : normaliseRequiredText(input.title, "Challenge title", 200);
+
+  const description =
+    input.description === undefined
+      ? undefined
+      : normaliseRequiredContent(input.description, "Challenge description");
+
+  const instructions =
+    input.instructions === undefined
+      ? undefined
+      : normaliseRequiredContent(input.instructions, "Challenge instructions");
+
+  const maximumAttempts = input.maximumAttempts;
+
+  if (
+    maximumAttempts !== undefined &&
+    (!Number.isInteger(maximumAttempts) || maximumAttempts < 1 || maximumAttempts > MAXIMUM_INTEGER)
+  ) {
+    throw new InvalidChallengeInputError("Maximum attempts must be a positive integer.");
+  }
+
+  const learningObjectives =
+    input.learningObjectives === undefined
+      ? undefined
+      : normaliseLearningObjectives(input.learningObjectives);
+
+  return dependencies.prisma.$transaction(async (transaction) => {
+    const challenge = await transaction.challenge.findUnique({
+      where: {
+        id: challengeId,
+      },
+      select: {
+        id: true,
+        created_by: true,
+        archived_at: true,
+      },
+    });
+
+    if (!challenge || challenge.created_by !== context.userId) {
+      throw new ChallengeRevisionNotFoundError();
+    }
+
+    if (challenge.archived_at !== null) {
+      throw new ChallengeRevisionConflictError("An archived challenge cannot be edited.");
+    }
+
+    const revision = await transaction.challengeRevision.findFirst({
+      where: {
+        id: revisionId,
+        challenge_id: challengeId,
+      },
+      select: {
+        id: true,
+        challenge_id: true,
+        revision_number: true,
+        category_id: true,
+        title: true,
+        description: true,
+        instructions: true,
+        challenge_type: true,
+        difficulty: true,
+        maximum_score: true,
+        passing_score: true,
+        maximum_attempts: true,
+        learning_objectives: true,
+        status: true,
+        submitted_at: true,
+        published_at: true,
+        updated_at: true,
+      },
+    });
+
+    if (!revision) {
+      throw new ChallengeRevisionNotFoundError();
+    }
+
+    if (!["DRAFT", "CHANGES_REQUESTED"].includes(revision.status)) {
+      throw new ChallengeRevisionConflictError(
+        "Only draft or changes-requested challenge revisions can be edited.",
+      );
+    }
+
+    let categoryId: string | undefined;
+
+    if (input.categoryId !== undefined) {
+      const category = await transaction.challengeCategory.findFirst({
+        where: {
+          id: input.categoryId,
+          is_active: true,
+        },
+        select: {
+          id: true,
+        },
+      });
+
+      if (!category) {
+        throw new ChallengeCategoryUnavailableError();
+      }
+
+      categoryId = category.id;
+    }
+
+    const maximumScore =
+      input.maximumScore === undefined
+        ? Number(revision.maximum_score)
+        : normaliseScore(input.maximumScore, "Maximum score", false);
+
+    const passingScore =
+      input.passingScore === undefined
+        ? Number(revision.passing_score)
+        : normaliseScore(input.passingScore, "Passing score", true);
+
+    if (passingScore > maximumScore) {
+      throw new InvalidChallengeInputError("Passing score cannot exceed maximum score.");
+    }
+
+    const newStatus = revision.status === "CHANGES_REQUESTED" ? "DRAFT" : revision.status;
+
+    const data = {
+      ...(categoryId !== undefined ? { category_id: categoryId } : {}),
+      ...(title !== undefined ? { title } : {}),
+      ...(description !== undefined ? { description } : {}),
+      ...(instructions !== undefined ? { instructions } : {}),
+      ...(input.challengeType !== undefined ? { challenge_type: input.challengeType } : {}),
+      ...(input.difficulty !== undefined ? { difficulty: input.difficulty } : {}),
+      ...(input.maximumScore !== undefined ? { maximum_score: maximumScore } : {}),
+      ...(input.passingScore !== undefined ? { passing_score: passingScore } : {}),
+      ...(maximumAttempts !== undefined ? { maximum_attempts: maximumAttempts } : {}),
+      ...(learningObjectives !== undefined ? { learning_objectives: learningObjectives } : {}),
+      ...(newStatus !== revision.status
+        ? {
+            status: "DRAFT" as const,
+            submitted_at: null,
+          }
+        : {}),
+    };
+
+    // Compare the revision fields and timestamp captured during the read so
+    // stale concurrent updates are rejected even within the same millisecond.
+    const updateResult = await transaction.challengeRevision.updateMany({
+      where: {
+        id: revision.id,
+        challenge_id: challengeId,
+        revision_number: revision.revision_number,
+        category_id: revision.category_id,
+        title: revision.title,
+        description: revision.description,
+        instructions: revision.instructions,
+        challenge_type: revision.challenge_type,
+        difficulty: revision.difficulty,
+        maximum_score: revision.maximum_score,
+        passing_score: revision.passing_score,
+        maximum_attempts: revision.maximum_attempts,
+        learning_objectives: {
+          equals: revision.learning_objectives as Prisma.InputJsonValue,
+        },
+        submitted_at: revision.submitted_at,
+        published_at: revision.published_at,
+        status: revision.status,
+        updated_at: revision.updated_at,
+      },
+      data,
+    });
+
+    if (updateResult.count !== 1) {
+      throw new ChallengeRevisionConflictError(
+        "The challenge revision changed while the update was being processed. Reload it and try again.",
+      );
+    }
+
+    const updatedRevision = await transaction.challengeRevision.findUnique({
+      where: {
+        id: revision.id,
+      },
+      include: {
+        category: {
+          select: {
+            id: true,
+            name: true,
+            slug: true,
+          },
+        },
+      },
+    });
+
+    if (!updatedRevision) {
+      throw new ChallengeRevisionNotFoundError();
+    }
+
+    await transaction.auditLog.create({
+      data: {
+        actor_user_id: context.userId,
+        actor_role_snapshot: context.actorRoleSnapshot,
+        action: "CHALLENGE_REVISION_UPDATED",
+        entity_type: "CHALLENGE_REVISION",
+        entity_id: revision.id,
+        request_id: context.requestId,
+        before_data: {
+          revisionNumber: revision.revision_number,
+          categoryId: revision.category_id,
+          title: revision.title,
+          description: revision.description,
+          instructions: revision.instructions,
+          challengeType: revision.challenge_type,
+          difficulty: revision.difficulty,
+          maximumScore: Number(revision.maximum_score),
+          passingScore: Number(revision.passing_score),
+          maximumAttempts: revision.maximum_attempts,
+          learningObjectives: revision.learning_objectives as string[],
+          status: revision.status,
+        },
+        after_data: {
+          revisionNumber: updatedRevision.revision_number,
+          categoryId: updatedRevision.category_id,
+          title: updatedRevision.title,
+          description: updatedRevision.description,
+          instructions: updatedRevision.instructions,
+          challengeType: updatedRevision.challenge_type,
+          difficulty: updatedRevision.difficulty,
+          maximumScore: Number(updatedRevision.maximum_score),
+          passingScore: Number(updatedRevision.passing_score),
+          maximumAttempts: updatedRevision.maximum_attempts,
+          learningObjectives: updatedRevision.learning_objectives as string[],
+          status: updatedRevision.status,
+        },
+      },
+    });
+
+    return updatedRevision;
   });
 }
