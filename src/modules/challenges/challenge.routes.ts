@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 
 import {
   createChallenge,
+  createChallengeRevision,
   getChallengeById,
   updateChallengeRevision,
   type CreateChallengeInput,
@@ -266,6 +267,84 @@ export async function challengeRoutes(app: FastifyInstance): Promise<void> {
                 createdAt: revision.created_at.toISOString(),
                 updatedAt: revision.updated_at.toISOString(),
               })),
+            },
+          },
+          meta: {
+            requestId: request.id,
+          },
+        });
+      } catch (error) {
+        return handleChallengeError(error, request, reply);
+      }
+    },
+  );
+
+  app.post<{ Params: ChallengeIdParams }>(
+    "/api/v1/challenges/:id/revisions",
+    {
+      preHandler: [app.authenticate, app.authorize("challenges.update.own")],
+      schema: challengeIdSchema,
+      attachValidation: true,
+    },
+    async (request, reply) => {
+      if (request.validationError) {
+        return reply.code(400).send(validationErrorResponse(request.id));
+      }
+
+      const user = request.authenticatedUser;
+
+      if (!user) {
+        return reply
+          .code(401)
+          .send(
+            errorResponse(
+              request.id,
+              "UNAUTHENTICATED",
+              "A valid authenticated session is required.",
+            ),
+          );
+      }
+
+      try {
+        const actorRoleSnapshot = user.roles.includes("ADMINISTRATOR")
+          ? "ADMINISTRATOR"
+          : user.roles.includes("CONTRIBUTOR")
+            ? "CONTRIBUTOR"
+            : null;
+
+        const revision = await createChallengeRevision(
+          request.params.id,
+          {
+            userId: user.id,
+            actorRoleSnapshot,
+            requestId: request.id,
+          },
+          {
+            prisma: app.prisma,
+          },
+        );
+
+        return reply.code(201).send({
+          data: {
+            revision: {
+              id: revision.id,
+              challengeId: revision.challenge_id,
+              revisionNumber: revision.revision_number,
+              category: revision.category,
+              title: revision.title,
+              description: revision.description,
+              instructions: revision.instructions,
+              challengeType: revision.challenge_type,
+              difficulty: revision.difficulty,
+              maximumScore: Number(revision.maximum_score),
+              passingScore: Number(revision.passing_score),
+              maximumAttempts: revision.maximum_attempts,
+              learningObjectives: revision.learning_objectives,
+              status: revision.status,
+              submittedAt: revision.submitted_at?.toISOString() ?? null,
+              publishedAt: revision.published_at?.toISOString() ?? null,
+              createdAt: revision.created_at.toISOString(),
+              updatedAt: revision.updated_at.toISOString(),
             },
           },
           meta: {

@@ -119,6 +119,10 @@ function normaliseLearningObjectives(objectives: string[]): string[] {
   );
 }
 
+function isUniqueConstraintViolation(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "code" in error && error.code === "P2002";
+}
+
 export async function createChallenge(
   input: CreateChallengeInput,
   context: CreateChallengeContext,
@@ -544,5 +548,185 @@ export async function updateChallengeRevision(
     });
 
     return updatedRevision;
+  });
+}
+
+export async function createChallengeRevision(
+  challengeId: string,
+  context: CreateChallengeContext,
+  dependencies: ChallengeServiceDependencies,
+) {
+  return dependencies.prisma.$transaction(async (transaction) => {
+    const challenge = await transaction.challenge.findUnique({
+      where: {
+        id: challengeId,
+      },
+      select: {
+        id: true,
+        created_by: true,
+        archived_at: true,
+      },
+    });
+
+    if (!challenge || challenge.created_by !== context.userId) {
+      throw new ChallengeRevisionNotFoundError();
+    }
+
+    if (challenge.archived_at !== null) {
+      throw new ChallengeRevisionConflictError(
+        "An archived challenge cannot receive a new revision.",
+      );
+    }
+
+    // A challenge must not have an unresolved working revision.
+    const workingRevision = await transaction.challengeRevision.findFirst({
+      where: {
+        challenge_id: challengeId,
+        status: {
+          in: ["DRAFT", "PENDING_REVIEW", "CHANGES_REQUESTED", "APPROVED"],
+        },
+      },
+      select: {
+        id: true,
+        status: true,
+      },
+    });
+
+    if (workingRevision) {
+      throw new ChallengeRevisionConflictError(
+        "This challenge already has a working revision. Complete or resolve it before creating another.",
+      );
+    }
+
+    // The latest published revision is the source for the new draft.
+    const publishedRevision = await transaction.challengeRevision.findFirst({
+      where: {
+        challenge_id: challengeId,
+        status: "PUBLISHED",
+      },
+      orderBy: {
+        revision_number: "desc",
+      },
+      select: {
+        id: true,
+        revision_number: true,
+        category_id: true,
+        title: true,
+        description: true,
+        instructions: true,
+        challenge_type: true,
+        difficulty: true,
+        maximum_score: true,
+        passing_score: true,
+        maximum_attempts: true,
+        learning_objectives: true,
+        evaluation_config: {
+          select: {
+            evaluation_method: true,
+            configuration: true,
+            schema_version: true,
+          },
+        },
+      },
+    });
+
+    if (!publishedRevision) {
+      throw new ChallengeRevisionConflictError(
+        "A published revision is required before creating a new revision.",
+      );
+    }
+
+    const evaluationConfig = publishedRevision.evaluation_config;
+
+    if (!evaluationConfig) {
+      throw new ChallengeRevisionConflictError(
+        "The published revision has no evaluation configuration and cannot be cloned.",
+      );
+    }
+
+    // Calculate the next sequential revision number.
+    const revisionNumbers = await transaction.challengeRevision.aggregate({
+      where: {
+        challenge_id: challengeId,
+      },
+      _max: {
+        revision_number: true,
+      },
+    });
+
+    const nextRevisionNumber = (revisionNumbers._max.revision_number ?? 0) + 1;
+
+    // Catch uniqueness violations only from the revision insert.
+    const revision = await (async () => {
+      try {
+        return await transaction.challengeRevision.create({
+          data: {
+            challenge_id: challengeId,
+            revision_number: nextRevisionNumber,
+            category_id: publishedRevision.category_id,
+            title: publishedRevision.title,
+            description: publishedRevision.description,
+            instructions: publishedRevision.instructions,
+            challenge_type: publishedRevision.challenge_type,
+            difficulty: publishedRevision.difficulty,
+            maximum_score: publishedRevision.maximum_score,
+            passing_score: publishedRevision.passing_score,
+            maximum_attempts: publishedRevision.maximum_attempts,
+            learning_objectives: publishedRevision.learning_objectives as Prisma.InputJsonValue,
+            status: "DRAFT",
+            created_by: context.userId,
+            evaluation_config: {
+              create: {
+                evaluation_method: evaluationConfig.evaluation_method,
+                configuration: evaluationConfig.configuration as Prisma.InputJsonValue,
+                schema_version: evaluationConfig.schema_version,
+              },
+            },
+          },
+          include: {
+            category: {
+              select: {
+                id: true,
+                name: true,
+                slug: true,
+              },
+            },
+          },
+        });
+      } catch (error) {
+        if (isUniqueConstraintViolation(error)) {
+          throw new ChallengeRevisionConflictError(
+            "A revision already exists in this state. Reload the challenge and try again.",
+          );
+        }
+
+        throw error;
+      }
+    })();
+
+    // Record creation in the same transaction as the revision.
+    await transaction.auditLog.create({
+      data: {
+        actor_user_id: context.userId,
+        actor_role_snapshot: context.actorRoleSnapshot,
+        action: "CHALLENGE_REVISION_CREATED",
+        entity_type: "CHALLENGE_REVISION",
+        entity_id: revision.id,
+        request_id: context.requestId,
+        after_data: {
+          challengeId,
+          sourceRevisionId: publishedRevision.id,
+          revisionId: revision.id,
+          revisionNumber: revision.revision_number,
+          categoryId: revision.category_id,
+          title: revision.title,
+          challengeType: revision.challenge_type,
+          difficulty: revision.difficulty,
+          status: revision.status,
+        },
+      },
+    });
+
+    return revision;
   });
 }

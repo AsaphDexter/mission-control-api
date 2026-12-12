@@ -6,9 +6,11 @@ import { getPrismaClient } from "../../src/lib/prisma.js";
 import {
   ChallengeCategoryUnavailableError,
   ChallengeNotFoundError,
+  ChallengeRevisionConflictError,
 } from "../../src/modules/challenges/challenge.errors.js";
 import {
   createChallenge,
+  createChallengeRevision,
   getChallengeById,
   updateChallengeRevision,
   type CreateChallengeInput,
@@ -75,8 +77,6 @@ beforeAll(async () => {
 });
 
 afterEach(async () => {
-  // Discover all challenges created by this isolated integration user.
-  // This also cleans up any partial records if a transaction regression occurs.
   if (integrationUserId) {
     const challenges = await prisma.challenge.findMany({
       where: {
@@ -95,36 +95,87 @@ afterEach(async () => {
   }
 
   if (createdChallengeIds.length > 0) {
-    await prisma.challengeRevision.deleteMany({
+    const disposableRevisions = await prisma.challengeRevision.findMany({
       where: {
         challenge_id: {
           in: createdChallengeIds,
         },
+        published_at: null,
+        status: {
+          not: "PUBLISHED",
+        },
+      },
+      select: {
+        id: true,
       },
     });
+
+    const disposableRevisionIds = disposableRevisions.map((revision) => revision.id);
+
+    if (disposableRevisionIds.length > 0) {
+      await prisma.challengeEvaluationConfig.deleteMany({
+        where: {
+          challenge_revision_id: {
+            in: disposableRevisionIds,
+          },
+        },
+      });
+
+      await prisma.challengeRevision.deleteMany({
+        where: {
+          id: {
+            in: disposableRevisionIds,
+          },
+        },
+      });
+    }
 
     await prisma.challenge.deleteMany({
       where: {
         id: {
           in: createdChallengeIds,
         },
-      },
-    });
-
-    createdChallengeIds.length = 0;
-  }
-
-  if (createdCategoryIds.length > 0) {
-    await prisma.challengeCategory.deleteMany({
-      where: {
-        id: {
-          in: createdCategoryIds,
+        revisions: {
+          none: {},
         },
       },
     });
-
-    createdCategoryIds.length = 0;
   }
+
+  // This cleanup also runs when a test created a category
+  // but did not successfully create a challenge.
+  const remainingRevisions =
+    createdChallengeIds.length > 0
+      ? await prisma.challengeRevision.findMany({
+          where: {
+            challenge_id: {
+              in: createdChallengeIds,
+            },
+          },
+          select: {
+            category_id: true,
+          },
+        })
+      : [];
+
+  const retainedCategoryIds = new Set(remainingRevisions.map((revision) => revision.category_id));
+
+  const disposableCategoryIds = createdCategoryIds.filter(
+    (categoryId) => !retainedCategoryIds.has(categoryId),
+  );
+
+  if (disposableCategoryIds.length > 0) {
+    await prisma.challengeCategory.deleteMany({
+      where: {
+        id: {
+          in: disposableCategoryIds,
+        },
+      },
+    });
+  }
+
+  createdChallengeIds.length = 0;
+  createdCategoryIds.length = 0;
 });
 
 afterAll(async () => {
@@ -169,6 +220,45 @@ async function createIntegrationChallenge(categoryId: string) {
   createdChallengeIds.push(result.challenge.id);
 
   return result;
+}
+
+async function publishIntegrationChallenge(categoryId: string) {
+  const created = await createIntegrationChallenge(categoryId);
+
+  const evaluationConfiguration = {
+    assertions: [
+      {
+        path: "$.status",
+        operator: "equals",
+        expected: "success",
+      },
+    ],
+  };
+
+  await prisma.challengeEvaluationConfig.create({
+    data: {
+      challenge_revision_id: created.revision.id,
+      evaluation_method: "AUTOMATIC",
+      configuration: evaluationConfiguration,
+      schema_version: 1,
+    },
+  });
+
+  const publishedRevision = await prisma.challengeRevision.update({
+    where: {
+      id: created.revision.id,
+    },
+    data: {
+      status: "PUBLISHED",
+      published_at: new Date(),
+    },
+  });
+
+  return {
+    ...created,
+    revision: publishedRevision,
+    evaluationConfiguration,
+  };
 }
 
 describe("PostgreSQL challenge operations", () => {
@@ -555,5 +645,279 @@ describe("PostgreSQL challenge operations", () => {
     expect(persistedRevision).not.toBeNull();
     expect(persistedRevision?.title).toBe(originalTitle);
     expect(persistedRevision?.status).toBe("DRAFT");
+  });
+
+  it("creates and persists the next draft revision by cloning the latest published revision and evaluation configuration", async () => {
+    const category = await createCategory();
+    const published = await publishIntegrationChallenge(category.id);
+    const requestId = `challenge-revision-create-${randomUUID()}`;
+
+    const result = await createChallengeRevision(
+      published.challenge.id,
+      createContext(requestId),
+      dependencies,
+    );
+
+    expect(result).toMatchObject({
+      id: expect.any(String),
+      challenge_id: published.challenge.id,
+      revision_number: 2,
+      category_id: category.id,
+      title: INPUT.title,
+      description: INPUT.description,
+      instructions: INPUT.instructions,
+      challenge_type: INPUT.challengeType,
+      difficulty: INPUT.difficulty,
+      maximum_attempts: INPUT.maximumAttempts,
+      status: "DRAFT",
+      created_by: integrationUserId,
+      submitted_at: null,
+      published_at: null,
+    });
+
+    expect(Number(result.maximum_score)).toBe(INPUT.maximumScore);
+    expect(Number(result.passing_score)).toBe(INPUT.passingScore);
+    expect(result.learning_objectives).toEqual(INPUT.learningObjectives);
+
+    const persistedRevision = await prisma.challengeRevision.findUnique({
+      where: {
+        id: result.id,
+      },
+      include: {
+        category: true,
+        evaluation_config: true,
+      },
+    });
+
+    expect(persistedRevision).not.toBeNull();
+
+    expect(persistedRevision).toMatchObject({
+      id: result.id,
+      challenge_id: published.challenge.id,
+      revision_number: 2,
+      status: "DRAFT",
+      category: {
+        id: category.id,
+        name: category.name,
+        slug: category.slug,
+      },
+      evaluation_config: {
+        evaluation_method: "AUTOMATIC",
+        configuration: published.evaluationConfiguration,
+        schema_version: 1,
+      },
+    });
+
+    // The original published revision must remain unchanged.
+    const originalRevision = await prisma.challengeRevision.findUnique({
+      where: {
+        id: published.revision.id,
+      },
+      include: {
+        evaluation_config: true,
+      },
+    });
+
+    expect(originalRevision).toMatchObject({
+      id: published.revision.id,
+      revision_number: 1,
+      status: "PUBLISHED",
+      evaluation_config: {
+        evaluation_method: "AUTOMATIC",
+        configuration: published.evaluationConfiguration,
+        schema_version: 1,
+      },
+    });
+
+    const auditEvent = await prisma.auditLog.findFirst({
+      where: {
+        request_id: requestId,
+        entity_type: "CHALLENGE_REVISION",
+        entity_id: result.id,
+        action: "CHALLENGE_REVISION_CREATED",
+      },
+    });
+
+    expect(auditEvent).not.toBeNull();
+
+    expect(auditEvent).toMatchObject({
+      actor_user_id: integrationUserId,
+      actor_role_snapshot: "CONTRIBUTOR",
+      action: "CHALLENGE_REVISION_CREATED",
+      entity_type: "CHALLENGE_REVISION",
+      entity_id: result.id,
+      request_id: requestId,
+    });
+
+    expect(auditEvent?.after_data).toMatchObject({
+      challengeId: published.challenge.id,
+      sourceRevisionId: published.revision.id,
+      revisionId: result.id,
+      revisionNumber: 2,
+      categoryId: category.id,
+      title: INPUT.title,
+      status: "DRAFT",
+    });
+  });
+
+  it("rejects creation when another working revision already exists", async () => {
+    const category = await createCategory();
+    const published = await publishIntegrationChallenge(category.id);
+
+    const firstRevision = await createChallengeRevision(
+      published.challenge.id,
+      createContext(),
+      dependencies,
+    );
+
+    expect(firstRevision.status).toBe("DRAFT");
+
+    await expect(
+      createChallengeRevision(published.challenge.id, createContext(), dependencies),
+    ).rejects.toBeInstanceOf(ChallengeRevisionConflictError);
+
+    const revisions = await prisma.challengeRevision.findMany({
+      where: {
+        challenge_id: published.challenge.id,
+      },
+      orderBy: {
+        revision_number: "asc",
+      },
+    });
+
+    expect(revisions).toHaveLength(2);
+    expect(revisions.map((revision) => revision.status)).toEqual(["PUBLISHED", "DRAFT"]);
+  });
+
+  it("rejects revision creation when the challenge has no published revision", async () => {
+    const category = await createCategory();
+    const created = await createIntegrationChallenge(category.id);
+
+    const revisionCountBefore = await prisma.challengeRevision.count({
+      where: {
+        challenge_id: created.challenge.id,
+      },
+    });
+
+    await expect(
+      createChallengeRevision(created.challenge.id, createContext(), dependencies),
+    ).rejects.toBeInstanceOf(ChallengeRevisionConflictError);
+
+    const revisionCountAfter = await prisma.challengeRevision.count({
+      where: {
+        challenge_id: created.challenge.id,
+      },
+    });
+
+    expect(revisionCountAfter).toBe(revisionCountBefore);
+  });
+
+  it("allows only one concurrent request to create the next revision", async () => {
+    const category = await createCategory();
+    const published = await publishIntegrationChallenge(category.id);
+
+    const requestIdOne = `challenge-revision-concurrent-${randomUUID()}`;
+    const requestIdTwo = `challenge-revision-concurrent-${randomUUID()}`;
+
+    const results = await Promise.allSettled([
+      createChallengeRevision(published.challenge.id, createContext(requestIdOne), dependencies),
+      createChallengeRevision(published.challenge.id, createContext(requestIdTwo), dependencies),
+    ]);
+
+    const successfulResults = results.filter((result) => result.status === "fulfilled");
+
+    const rejectedResults = results.filter((result) => result.status === "rejected");
+
+    expect(successfulResults).toHaveLength(1);
+    expect(rejectedResults).toHaveLength(1);
+
+    const rejection = rejectedResults[0];
+
+    expect(rejection?.status).toBe("rejected");
+
+    if (rejection?.status === "rejected") {
+      expect(rejection.reason).toBeInstanceOf(ChallengeRevisionConflictError);
+    }
+
+    const revisions = await prisma.challengeRevision.findMany({
+      where: {
+        challenge_id: published.challenge.id,
+      },
+      orderBy: {
+        revision_number: "asc",
+      },
+    });
+
+    expect(revisions).toHaveLength(2);
+
+    expect(revisions.map((revision) => revision.status)).toEqual(["PUBLISHED", "DRAFT"]);
+
+    const creationAuditEvents = await prisma.auditLog.findMany({
+      where: {
+        request_id: {
+          in: [requestIdOne, requestIdTwo],
+        },
+        action: "CHALLENGE_REVISION_CREATED",
+      },
+    });
+
+    expect(creationAuditEvents).toHaveLength(1);
+  });
+
+  it("rolls back revision and evaluation configuration creation when audit persistence fails", async () => {
+    const category = await createCategory();
+    const published = await publishIntegrationChallenge(category.id);
+
+    const revisionCountBefore = await prisma.challengeRevision.count({
+      where: {
+        challenge_id: published.challenge.id,
+      },
+    });
+
+    const configCountBefore = await prisma.challengeEvaluationConfig.count({
+      where: {
+        challenge_revision: {
+          challenge_id: published.challenge.id,
+        },
+      },
+    });
+
+    // audit_logs.request_id is VARCHAR(100).
+    // The oversized value causes the audit insert to fail.
+    const invalidRequestId = "r".repeat(101);
+
+    await expect(
+      createChallengeRevision(
+        published.challenge.id,
+        createContext(invalidRequestId),
+        dependencies,
+      ),
+    ).rejects.toThrow();
+
+    const revisionCountAfter = await prisma.challengeRevision.count({
+      where: {
+        challenge_id: published.challenge.id,
+      },
+    });
+
+    const configCountAfter = await prisma.challengeEvaluationConfig.count({
+      where: {
+        challenge_revision: {
+          challenge_id: published.challenge.id,
+        },
+      },
+    });
+
+    expect(revisionCountAfter).toBe(revisionCountBefore);
+    expect(configCountAfter).toBe(configCountBefore);
+
+    const auditEvent = await prisma.auditLog.findFirst({
+      where: {
+        request_id: invalidRequestId,
+        action: "CHALLENGE_REVISION_CREATED",
+      },
+    });
+
+    expect(auditEvent).toBeNull();
   });
 });
