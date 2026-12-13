@@ -63,6 +63,18 @@ export interface ChallengeReadContext {
   canReadAll: boolean;
 }
 
+export type ChallengeReviewDecision = "APPROVE" | "REQUEST_CHANGES" | "REJECT";
+
+export interface ReviewChallengeRevisionInput {
+  decision: ChallengeReviewDecision;
+  feedback?: string;
+}
+
+export interface ChallengePaginationInput {
+  limit: number;
+  offset: number;
+}
+
 const MAXIMUM_SCORE_LIMIT = 999999.99;
 const DEFAULT_MAXIMUM_ATTEMPTS = 3;
 const MAXIMUM_INTEGER = 2147483647;
@@ -728,5 +740,420 @@ export async function createChallengeRevision(
     });
 
     return revision;
+  });
+}
+
+export async function submitChallengeRevision(
+  challengeId: string,
+  revisionId: string,
+  context: CreateChallengeContext,
+  dependencies: ChallengeServiceDependencies,
+) {
+  return dependencies.prisma.$transaction(async (transaction) => {
+    const challenge = await transaction.challenge.findUnique({
+      where: {
+        id: challengeId,
+      },
+      select: {
+        id: true,
+        created_by: true,
+        archived_at: true,
+      },
+    });
+
+    if (!challenge || challenge.created_by !== context.userId) {
+      throw new ChallengeRevisionNotFoundError();
+    }
+
+    if (challenge.archived_at !== null) {
+      throw new ChallengeRevisionConflictError(
+        "An archived challenge cannot be submitted for review.",
+      );
+    }
+
+    const revision = await transaction.challengeRevision.findFirst({
+      where: {
+        id: revisionId,
+        challenge_id: challengeId,
+      },
+      select: {
+        id: true,
+        challenge_id: true,
+        revision_number: true,
+        category_id: true,
+        title: true,
+        description: true,
+        instructions: true,
+        challenge_type: true,
+        difficulty: true,
+        maximum_score: true,
+        passing_score: true,
+        maximum_attempts: true,
+        learning_objectives: true,
+        status: true,
+        submitted_at: true,
+        updated_at: true,
+      },
+    });
+
+    if (!revision) {
+      throw new ChallengeRevisionNotFoundError();
+    }
+
+    if (revision.status !== "DRAFT" || revision.submitted_at !== null) {
+      throw new ChallengeRevisionConflictError(
+        "Only unsubmitted draft revisions can be submitted for review.",
+      );
+    }
+
+    const submittedAt = new Date();
+
+    // Compare-and-swap prevents submission against a revision
+    // whose content or lifecycle state changed after it was read.
+    const updateResult = await transaction.challengeRevision.updateMany({
+      where: {
+        id: revision.id,
+        challenge_id: challengeId,
+        revision_number: revision.revision_number,
+        category_id: revision.category_id,
+        title: revision.title,
+        description: revision.description,
+        instructions: revision.instructions,
+        challenge_type: revision.challenge_type,
+        difficulty: revision.difficulty,
+        maximum_score: revision.maximum_score,
+        passing_score: revision.passing_score,
+        maximum_attempts: revision.maximum_attempts,
+        learning_objectives: {
+          equals: revision.learning_objectives as Prisma.InputJsonValue,
+        },
+        status: "DRAFT",
+        submitted_at: null,
+        updated_at: revision.updated_at,
+      },
+      data: {
+        status: "PENDING_REVIEW",
+        submitted_at: submittedAt,
+      },
+    });
+
+    if (updateResult.count !== 1) {
+      throw new ChallengeRevisionConflictError(
+        "The revision changed before it could be submitted. Reload it and try again.",
+      );
+    }
+
+    const submittedRevision = await transaction.challengeRevision.findUnique({
+      where: {
+        id: revision.id,
+      },
+      include: {
+        category: {
+          select: {
+            id: true,
+            name: true,
+            slug: true,
+          },
+        },
+      },
+    });
+
+    if (!submittedRevision) {
+      throw new ChallengeRevisionNotFoundError();
+    }
+
+    await transaction.auditLog.create({
+      data: {
+        actor_user_id: context.userId,
+        actor_role_snapshot: context.actorRoleSnapshot,
+        action: "CHALLENGE_REVISION_SUBMITTED",
+        entity_type: "CHALLENGE_REVISION",
+        entity_id: revision.id,
+        request_id: context.requestId,
+        before_data: {
+          revisionNumber: revision.revision_number,
+          categoryId: revision.category_id,
+          title: revision.title,
+          description: revision.description,
+          instructions: revision.instructions,
+          challengeType: revision.challenge_type,
+          difficulty: revision.difficulty,
+          maximumScore: Number(revision.maximum_score),
+          passingScore: Number(revision.passing_score),
+          maximumAttempts: revision.maximum_attempts,
+          learningObjectives: revision.learning_objectives,
+          status: revision.status,
+          submittedAt: null,
+        },
+        after_data: {
+          revisionNumber: submittedRevision.revision_number,
+          categoryId: submittedRevision.category_id,
+          title: submittedRevision.title,
+          description: submittedRevision.description,
+          instructions: submittedRevision.instructions,
+          challengeType: submittedRevision.challenge_type,
+          difficulty: submittedRevision.difficulty,
+          maximumScore: Number(submittedRevision.maximum_score),
+          passingScore: Number(submittedRevision.passing_score),
+          maximumAttempts: submittedRevision.maximum_attempts,
+          learningObjectives: submittedRevision.learning_objectives,
+          status: submittedRevision.status,
+          submittedAt: submittedRevision.submitted_at?.toISOString() ?? null,
+        },
+      },
+    });
+
+    return submittedRevision;
+  });
+}
+
+export async function listChallengeReviewQueue(
+  input: ChallengePaginationInput,
+  dependencies: ChallengeServiceDependencies,
+) {
+  const where = {
+    status: "PENDING_REVIEW" as const,
+    challenge: {
+      is: {
+        archived_at: null,
+      },
+    },
+  };
+
+  const [total, revisions] = await Promise.all([
+    dependencies.prisma.challengeRevision.count({
+      where,
+    }),
+    dependencies.prisma.challengeRevision.findMany({
+      where,
+      orderBy: [
+        {
+          submitted_at: {
+            sort: "asc",
+            nulls: "last",
+          },
+        },
+        {
+          id: "asc",
+        },
+      ],
+      skip: input.offset,
+      take: input.limit,
+      select: {
+        id: true,
+        challenge_id: true,
+        revision_number: true,
+        title: true,
+        description: true,
+        instructions: true,
+        challenge_type: true,
+        difficulty: true,
+        maximum_score: true,
+        passing_score: true,
+        maximum_attempts: true,
+        learning_objectives: true,
+        status: true,
+        submitted_at: true,
+        created_at: true,
+        updated_at: true,
+        category: {
+          select: {
+            id: true,
+            name: true,
+            slug: true,
+          },
+        },
+        author: {
+          select: {
+            id: true,
+            first_name: true,
+            last_name: true,
+            display_name: true,
+          },
+        },
+        evaluation_config: {
+          select: {
+            evaluation_method: true,
+            configuration: true,
+            schema_version: true,
+          },
+        },
+      },
+    }),
+  ]);
+
+  return {
+    revisions,
+    total,
+  };
+}
+
+export async function reviewChallengeRevision(
+  challengeId: string,
+  revisionId: string,
+  input: ReviewChallengeRevisionInput,
+  context: CreateChallengeContext,
+  dependencies: ChallengeServiceDependencies,
+) {
+  const feedback = input.feedback?.trim() || null;
+
+  if (input.decision !== "APPROVE" && feedback === null) {
+    throw new InvalidChallengeInputError(
+      "Feedback is required when rejecting a challenge revision or requesting changes.",
+    );
+  }
+
+  return dependencies.prisma.$transaction(async (transaction) => {
+    const revision = await transaction.challengeRevision.findFirst({
+      where: {
+        id: revisionId,
+        challenge_id: challengeId,
+      },
+      select: {
+        id: true,
+        challenge_id: true,
+        revision_number: true,
+        category_id: true,
+        title: true,
+        description: true,
+        instructions: true,
+        challenge_type: true,
+        difficulty: true,
+        maximum_score: true,
+        passing_score: true,
+        maximum_attempts: true,
+        learning_objectives: true,
+        created_by: true,
+        status: true,
+        submitted_at: true,
+        updated_at: true,
+        challenge: {
+          select: {
+            created_by: true,
+            archived_at: true,
+          },
+        },
+      },
+    });
+
+    if (!revision) {
+      throw new ChallengeRevisionNotFoundError();
+    }
+
+    if (revision.challenge.archived_at !== null) {
+      throw new ChallengeRevisionConflictError("An archived challenge cannot be reviewed.");
+    }
+
+    if (
+      revision.created_by === context.userId ||
+      revision.challenge.created_by === context.userId
+    ) {
+      throw new ChallengeRevisionConflictError(
+        "A reviewer cannot review their own challenge submission.",
+      );
+    }
+
+    if (revision.status !== "PENDING_REVIEW") {
+      throw new ChallengeRevisionConflictError(
+        "Only challenge revisions pending review can receive a review decision.",
+      );
+    }
+
+    const newStatus =
+      input.decision === "APPROVE"
+        ? "APPROVED"
+        : input.decision === "REQUEST_CHANGES"
+          ? "CHANGES_REQUESTED"
+          : "REJECTED";
+
+    // Compare-and-swap prevents multiple reviewers from deciding
+    // the same revision using an outdated database snapshot.
+    const updateResult = await transaction.challengeRevision.updateMany({
+      where: {
+        id: revision.id,
+        challenge_id: challengeId,
+        revision_number: revision.revision_number,
+        category_id: revision.category_id,
+        title: revision.title,
+        description: revision.description,
+        instructions: revision.instructions,
+        challenge_type: revision.challenge_type,
+        difficulty: revision.difficulty,
+        maximum_score: revision.maximum_score,
+        passing_score: revision.passing_score,
+        maximum_attempts: revision.maximum_attempts,
+        learning_objectives: {
+          equals: revision.learning_objectives as Prisma.InputJsonValue,
+        },
+        status: "PENDING_REVIEW",
+        submitted_at: revision.submitted_at,
+        updated_at: revision.updated_at,
+      },
+      data: {
+        status: newStatus,
+      },
+    });
+
+    if (updateResult.count !== 1) {
+      throw new ChallengeRevisionConflictError(
+        "The revision changed before the review decision was saved. Reload it and try again.",
+      );
+    }
+
+    const reviewedRevision = await transaction.challengeRevision.findUnique({
+      where: {
+        id: revision.id,
+      },
+      include: {
+        category: {
+          select: {
+            id: true,
+            name: true,
+            slug: true,
+          },
+        },
+      },
+    });
+
+    if (!reviewedRevision) {
+      throw new ChallengeRevisionNotFoundError();
+    }
+
+    const review = await transaction.challengeReview.create({
+      data: {
+        challenge_revision_id: revision.id,
+        reviewer_id: context.userId,
+        decision: input.decision,
+        feedback,
+      },
+    });
+
+    await transaction.auditLog.create({
+      data: {
+        actor_user_id: context.userId,
+        actor_role_snapshot: context.actorRoleSnapshot,
+        action: "CHALLENGE_REVISION_REVIEWED",
+        entity_type: "CHALLENGE_REVISION",
+        entity_id: revision.id,
+        request_id: context.requestId,
+        before_data: {
+          revisionNumber: revision.revision_number,
+          status: revision.status,
+          submittedAt: revision.submitted_at?.toISOString() ?? null,
+        },
+        after_data: {
+          revisionNumber: reviewedRevision.revision_number,
+          status: reviewedRevision.status,
+          decision: input.decision,
+          feedback,
+          reviewId: review.id,
+        },
+      },
+    });
+
+    return {
+      revision: reviewedRevision,
+      review,
+    };
   });
 }

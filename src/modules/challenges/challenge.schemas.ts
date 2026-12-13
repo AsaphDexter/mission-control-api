@@ -177,3 +177,69 @@ export const updateChallengeRevisionSchema = {
     },
   },
 } as const;
+export const submitChallengeRevisionSchema = {
+  params: {
+    type: "object",
+    additionalProperties: false,
+    required: ["id", "revisionId"],
+    properties: {
+      id: {
+        type: "string",
+        pattern: UUID_PATTERN,
+      },
+      revisionId: {
+        type: "string",
+        pattern: UUID_PATTERN,
+      },
+    },
+  },
+} as const;
+export const listChallengeReviewQueueSchema = {
+  querystring: {
+    type: "object",
+    additionalProperties: false,
+    properties: {
+      limit: {
+        type: "integer",
+        minimum: 1,
+        maximum: 100,
+      },
+      offset: {
+        type: "integer",
+        minimum: 0,
+      },
+    },
+  },
+} as const;
+
+export const reviewChallengeRevisionSchema = {
+  params: {
+    type: "object",
+    additionalProperties: false,
+    required: ["id", "revisionId"],
+    properties: {
+      id: {
+        type: "string",
+        pattern: UUID_PATTERN,
+      },
+      revisionId: {
+        type: "string",
+        pattern: UUID_PATTERN,
+      },
+    },
+  },
+  body: {
+    type: "object",
+    additionalProperties: false,
+    required: ["decision"],
+    properties: {
+      decision: {
+        type: "string",
+        enum: ["APPROVE", "REQUEST_CHANGES", "REJECT"],
+      },
+      feedback: {
+        type: "string",
+      },
+    },
+  },
+} as const;
