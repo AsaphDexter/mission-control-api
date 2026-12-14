@@ -12,6 +12,7 @@ import {
   challengeIdSchema,
   createChallengeSchema,
   listChallengeReviewQueueSchema,
+  publishChallengeRevisionSchema,
   reviewChallengeRevisionSchema,
   submitChallengeRevisionSchema,
   updateChallengeRevisionSchema,
@@ -21,6 +22,7 @@ import {
   createChallengeRevision,
   getChallengeById,
   listChallengeReviewQueue,
+  publishChallengeRevision,
   reviewChallengeRevision,
   submitChallengeRevision,
   updateChallengeRevision,
@@ -675,6 +677,93 @@ export async function challengeRoutes(app: FastifyInstance) {
               feedback: result.review.feedback,
               createdAt: result.review.created_at.toISOString(),
             },
+          },
+          meta: {
+            requestId: request.id,
+          },
+        });
+      } catch (error) {
+        return handleChallengeError(error, request, reply);
+      }
+    },
+  );
+
+  app.post<{ Params: ChallengeRevisionParams }>(
+    "/api/v1/challenges/:id/revisions/:revisionId/publish",
+    {
+      preHandler: [app.authenticate, app.authorize("challenges.publish")],
+      schema: publishChallengeRevisionSchema,
+      attachValidation: true,
+    },
+    async (request, reply) => {
+      if (request.validationError) {
+        return reply.code(400).send(validationErrorResponse(request.id));
+      }
+
+      const user = request.authenticatedUser;
+
+      if (!user) {
+        return reply
+          .code(401)
+          .send(
+            errorResponse(
+              request.id,
+              "UNAUTHENTICATED",
+              "A valid authenticated session is required.",
+            ),
+          );
+      }
+
+      try {
+        const actorRoleSnapshot = user.roles.includes("ADMINISTRATOR")
+          ? "ADMINISTRATOR"
+          : user.roles.includes("CONTRIBUTOR")
+            ? "CONTRIBUTOR"
+            : null;
+
+        const result = await publishChallengeRevision(
+          request.params.id,
+          request.params.revisionId,
+          {
+            userId: user.id,
+            actorRoleSnapshot,
+            requestId: request.id,
+          },
+          {
+            prisma: app.prisma,
+          },
+        );
+
+        return reply.code(200).send({
+          data: {
+            revision: {
+              id: result.revision.id,
+              challengeId: result.revision.challenge_id,
+              revisionNumber: result.revision.revision_number,
+              category: result.revision.category,
+              title: result.revision.title,
+              description: result.revision.description,
+              instructions: result.revision.instructions,
+              challengeType: result.revision.challenge_type,
+              difficulty: result.revision.difficulty,
+              maximumScore: Number(result.revision.maximum_score),
+              passingScore: Number(result.revision.passing_score),
+              maximumAttempts: result.revision.maximum_attempts,
+              learningObjectives: result.revision.learning_objectives,
+              status: result.revision.status,
+              submittedAt: result.revision.submitted_at?.toISOString() ?? null,
+              publishedAt: result.revision.published_at?.toISOString() ?? null,
+              createdAt: result.revision.created_at.toISOString(),
+              updatedAt: result.revision.updated_at.toISOString(),
+            },
+            supersededRevision: result.supersededRevision
+              ? {
+                  id: result.supersededRevision.id,
+                  revisionNumber: result.supersededRevision.revision_number,
+                  status: result.supersededRevision.status,
+                  publishedAt: result.supersededRevision.published_at?.toISOString() ?? null,
+                }
+              : null,
           },
           meta: {
             requestId: request.id,

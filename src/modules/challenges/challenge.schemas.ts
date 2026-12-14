@@ -243,3 +243,20 @@ export const reviewChallengeRevisionSchema = {
     },
   },
 } as const;
+export const publishChallengeRevisionSchema = {
+  params: {
+    type: "object",
+    additionalProperties: false,
+    required: ["id", "revisionId"],
+    properties: {
+      id: {
+        type: "string",
+        pattern: UUID_PATTERN,
+      },
+      revisionId: {
+        type: "string",
+        pattern: UUID_PATTERN,
+      },
+    },
+  },
+} as const;

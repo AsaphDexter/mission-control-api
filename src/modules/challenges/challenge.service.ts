@@ -1157,3 +1157,203 @@ export async function reviewChallengeRevision(
     };
   });
 }
+
+export async function publishChallengeRevision(
+  challengeId: string,
+  revisionId: string,
+  context: CreateChallengeContext,
+  dependencies: ChallengeServiceDependencies,
+) {
+  try {
+    return await dependencies.prisma.$transaction(async (transaction) => {
+      const challenge = await transaction.challenge.findUnique({
+        where: {
+          id: challengeId,
+        },
+        select: {
+          id: true,
+          archived_at: true,
+        },
+      });
+
+      if (!challenge) {
+        throw new ChallengeRevisionNotFoundError();
+      }
+
+      if (challenge.archived_at !== null) {
+        throw new ChallengeRevisionConflictError("An archived challenge cannot be published.");
+      }
+
+      const revision = await transaction.challengeRevision.findFirst({
+        where: {
+          id: revisionId,
+          challenge_id: challengeId,
+        },
+        select: {
+          id: true,
+          challenge_id: true,
+          revision_number: true,
+          category_id: true,
+          title: true,
+          description: true,
+          instructions: true,
+          challenge_type: true,
+          difficulty: true,
+          maximum_score: true,
+          passing_score: true,
+          maximum_attempts: true,
+          learning_objectives: true,
+          status: true,
+          submitted_at: true,
+          published_at: true,
+          updated_at: true,
+        },
+      });
+
+      if (!revision) {
+        throw new ChallengeRevisionNotFoundError();
+      }
+
+      if (revision.status !== "APPROVED" || revision.published_at !== null) {
+        throw new ChallengeRevisionConflictError(
+          "Only approved, unpublished revisions can be published.",
+        );
+      }
+
+      const previousPublishedRevision = await transaction.challengeRevision.findFirst({
+        where: {
+          challenge_id: challengeId,
+          status: "PUBLISHED",
+        },
+        orderBy: {
+          revision_number: "desc",
+        },
+        select: {
+          id: true,
+          revision_number: true,
+          published_at: true,
+        },
+      });
+
+      if (previousPublishedRevision) {
+        const supersedeResult = await transaction.challengeRevision.updateMany({
+          where: {
+            id: previousPublishedRevision.id,
+            challenge_id: challengeId,
+            status: "PUBLISHED",
+            published_at: previousPublishedRevision.published_at,
+          },
+          data: {
+            status: "SUPERSEDED",
+          },
+        });
+
+        if (supersedeResult.count !== 1) {
+          throw new ChallengeRevisionConflictError(
+            "The currently published revision changed during publication. Reload the challenge and try again.",
+          );
+        }
+      }
+
+      const publishedAt = new Date();
+
+      const publishResult = await transaction.challengeRevision.updateMany({
+        where: {
+          id: revision.id,
+          challenge_id: challengeId,
+          revision_number: revision.revision_number,
+          category_id: revision.category_id,
+          title: revision.title,
+          description: revision.description,
+          instructions: revision.instructions,
+          challenge_type: revision.challenge_type,
+          difficulty: revision.difficulty,
+          maximum_score: revision.maximum_score,
+          passing_score: revision.passing_score,
+          maximum_attempts: revision.maximum_attempts,
+          learning_objectives: {
+            equals: revision.learning_objectives as Prisma.InputJsonValue,
+          },
+          status: "APPROVED",
+          submitted_at: revision.submitted_at,
+          published_at: null,
+          updated_at: revision.updated_at,
+        },
+        data: {
+          status: "PUBLISHED",
+          published_at: publishedAt,
+        },
+      });
+
+      if (publishResult.count !== 1) {
+        throw new ChallengeRevisionConflictError(
+          "The approved revision changed before it could be published. Reload the challenge and try again.",
+        );
+      }
+
+      const publishedRevision = await transaction.challengeRevision.findUnique({
+        where: {
+          id: revision.id,
+        },
+        include: {
+          category: {
+            select: {
+              id: true,
+              name: true,
+              slug: true,
+            },
+          },
+        },
+      });
+
+      if (!publishedRevision) {
+        throw new ChallengeRevisionNotFoundError();
+      }
+
+      await transaction.auditLog.create({
+        data: {
+          actor_user_id: context.userId,
+          actor_role_snapshot: context.actorRoleSnapshot,
+          action: "CHALLENGE_REVISION_PUBLISHED",
+          entity_type: "CHALLENGE_REVISION",
+          entity_id: revision.id,
+          request_id: context.requestId,
+          before_data: {
+            revisionNumber: revision.revision_number,
+            status: revision.status,
+            submittedAt: revision.submitted_at?.toISOString() ?? null,
+            publishedAt: null,
+            previousPublishedRevisionId: previousPublishedRevision?.id ?? null,
+          },
+          after_data: {
+            revisionNumber: publishedRevision.revision_number,
+            status: publishedRevision.status,
+            publishedAt: publishedRevision.published_at?.toISOString() ?? null,
+            supersededRevisionId: previousPublishedRevision?.id ?? null,
+          },
+        },
+      });
+
+      return {
+        revision: publishedRevision,
+        supersededRevision: previousPublishedRevision
+          ? {
+              ...previousPublishedRevision,
+              status: "SUPERSEDED" as const,
+            }
+          : null,
+      };
+    });
+  } catch (error) {
+    // The partial unique index allows only one published revision
+    // per challenge. Convert a concurrent publication violation
+    // into a domain conflict rather than an HTTP 500.
+    if (isUniqueConstraintViolation(error)) {
+      throw new ChallengeRevisionConflictError(
+        "Another revision was published concurrently. Reload the challenge and try again.",
+      );
+    }
+
+    throw error;
+  }
+}

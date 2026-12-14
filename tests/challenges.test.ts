@@ -172,6 +172,19 @@ const NEW_REVISION = {
   published_at: null,
 };
 
+const APPROVED_REVISION = {
+  ...NEW_REVISION,
+  status: "APPROVED",
+  submitted_at: CREATED_AT,
+  published_at: null,
+};
+
+const NEWLY_PUBLISHED_REVISION = {
+  ...APPROVED_REVISION,
+  status: "PUBLISHED",
+  published_at: new Date("2026-12-14T10:00:00.000Z"),
+};
+
 const CHALLENGE_WITH_REVISIONS = {
   ...CHALLENGE,
   revisions: [REVISION, PUBLISHED_REVISION],
@@ -1979,6 +1992,402 @@ describe("Challenge HTTP routes", () => {
     expectError(response, 500, "INTERNAL_SERVER_ERROR");
     expect(updateRevisionRecord).toHaveBeenCalledOnce();
     expect(createChallengeReviewRecord).toHaveBeenCalledOnce();
+    expect(createAuditRecord).toHaveBeenCalledOnce();
+  });
+
+  it("rejects unauthenticated challenge publication requests", async () => {
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/v1/challenges/${CHALLENGE_ID}/revisions/${NEW_REVISION_ID}/publish`,
+    });
+
+    expect(response.statusCode).toBe(401);
+    expect(runTransaction).not.toHaveBeenCalled();
+  });
+
+  it("rejects challenge publication without challenges.publish permission", async () => {
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/v1/challenges/${CHALLENGE_ID}/revisions/${NEW_REVISION_ID}/publish`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expectError(response, 403, "FORBIDDEN");
+    expect(runTransaction).not.toHaveBeenCalled();
+  });
+
+  it("publishes an approved challenge revision when no previous publication exists", async () => {
+    findUser.mockResolvedValue(activeUser("ADMINISTRATOR"));
+    grantPermissions("challenges.publish");
+
+    findRevisionForUpdate
+      .mockReset()
+      .mockResolvedValueOnce(APPROVED_REVISION)
+      .mockResolvedValueOnce(null);
+
+    findUpdatedRevision.mockResolvedValue(NEWLY_PUBLISHED_REVISION);
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/v1/challenges/${CHALLENGE_ID}/revisions/${NEW_REVISION_ID}/publish`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+
+    expect(response.json()).toMatchObject({
+      data: {
+        revision: {
+          id: NEW_REVISION_ID,
+          challengeId: CHALLENGE_ID,
+          revisionNumber: 3,
+          category: CATEGORY,
+          title: NEW_REVISION.title,
+          description: NEW_REVISION.description,
+          instructions: NEW_REVISION.instructions,
+          challengeType: "API_ASSERTION",
+          difficulty: "INTERMEDIATE",
+          maximumScore: 100,
+          passingScore: 70,
+          maximumAttempts: 3,
+          learningObjectives: NEW_REVISION.learning_objectives,
+          status: "PUBLISHED",
+          publishedAt: NEWLY_PUBLISHED_REVISION.published_at.toISOString(),
+        },
+        supersededRevision: null,
+      },
+      meta: {
+        requestId: expect.any(String),
+      },
+    });
+
+    expect(findChallengeForUpdate).toHaveBeenCalledOnce();
+    expect(findRevisionForUpdate).toHaveBeenCalledTimes(2);
+    expect(updateRevisionRecord).toHaveBeenCalledOnce();
+
+    expect(updateRevisionRecord).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          id: NEW_REVISION_ID,
+          challenge_id: CHALLENGE_ID,
+          status: "APPROVED",
+          published_at: null,
+        }),
+        data: {
+          status: "PUBLISHED",
+          published_at: expect.any(Date),
+        },
+      }),
+    );
+
+    expect(createAuditRecord).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          actor_user_id: TEST_USER_ID,
+          actor_role_snapshot: "ADMINISTRATOR",
+          action: "CHALLENGE_REVISION_PUBLISHED",
+          entity_type: "CHALLENGE_REVISION",
+          entity_id: NEW_REVISION_ID,
+          after_data: expect.objectContaining({
+            status: "PUBLISHED",
+            supersededRevisionId: null,
+          }),
+        }),
+      }),
+    );
+  });
+
+  it("supersedes the previous publication when publishing a replacement revision", async () => {
+    findUser.mockResolvedValue(activeUser("ADMINISTRATOR"));
+    grantPermissions("challenges.publish");
+
+    findRevisionForUpdate
+      .mockReset()
+      .mockResolvedValueOnce(APPROVED_REVISION)
+      .mockResolvedValueOnce(PUBLISHED_REVISION);
+
+    findUpdatedRevision.mockResolvedValue(NEWLY_PUBLISHED_REVISION);
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/v1/challenges/${CHALLENGE_ID}/revisions/${NEW_REVISION_ID}/publish`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+
+    expect(response.json()).toMatchObject({
+      data: {
+        revision: {
+          id: NEW_REVISION_ID,
+          status: "PUBLISHED",
+        },
+        supersededRevision: {
+          id: PUBLISHED_REVISION_ID,
+          revisionNumber: PUBLISHED_REVISION.revision_number,
+          status: "SUPERSEDED",
+          publishedAt: CREATED_AT.toISOString(),
+        },
+      },
+    });
+
+    expect(updateRevisionRecord).toHaveBeenCalledTimes(2);
+
+    expect(updateRevisionRecord).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({
+        where: expect.objectContaining({
+          id: PUBLISHED_REVISION_ID,
+          challenge_id: CHALLENGE_ID,
+          status: "PUBLISHED",
+          published_at: CREATED_AT,
+        }),
+        data: {
+          status: "SUPERSEDED",
+        },
+      }),
+    );
+
+    expect(updateRevisionRecord).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({
+        where: expect.objectContaining({
+          id: NEW_REVISION_ID,
+          challenge_id: CHALLENGE_ID,
+          status: "APPROVED",
+          published_at: null,
+        }),
+        data: {
+          status: "PUBLISHED",
+          published_at: expect.any(Date),
+        },
+      }),
+    );
+
+    expect(createAuditRecord).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          action: "CHALLENGE_REVISION_PUBLISHED",
+          entity_id: NEW_REVISION_ID,
+          after_data: expect.objectContaining({
+            status: "PUBLISHED",
+            supersededRevisionId: PUBLISHED_REVISION_ID,
+          }),
+        }),
+      }),
+    );
+  });
+
+  it.each([
+    "DRAFT",
+    "PENDING_REVIEW",
+    "CHANGES_REQUESTED",
+    "PUBLISHED",
+    "REJECTED",
+    "SUPERSEDED",
+    "ARCHIVED",
+  ])("returns HTTP 409 when attempting to publish a %s revision", async (status) => {
+    findUser.mockResolvedValue(activeUser("ADMINISTRATOR"));
+    grantPermissions("challenges.publish");
+
+    findRevisionForUpdate.mockResolvedValueOnce({
+      ...APPROVED_REVISION,
+      status,
+    });
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/v1/challenges/${CHALLENGE_ID}/revisions/${NEW_REVISION_ID}/publish`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expectError(response, 409, "CHALLENGE_REVISION_CONFLICT");
+    expect(updateRevisionRecord).not.toHaveBeenCalled();
+    expect(createAuditRecord).not.toHaveBeenCalled();
+  });
+
+  it("returns HTTP 409 when the approved revision already has a publication timestamp", async () => {
+    findUser.mockResolvedValue(activeUser("ADMINISTRATOR"));
+    grantPermissions("challenges.publish");
+
+    findRevisionForUpdate.mockResolvedValueOnce({
+      ...APPROVED_REVISION,
+      published_at: CREATED_AT,
+    });
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/v1/challenges/${CHALLENGE_ID}/revisions/${NEW_REVISION_ID}/publish`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expectError(response, 409, "CHALLENGE_REVISION_CONFLICT");
+    expect(updateRevisionRecord).not.toHaveBeenCalled();
+  });
+
+  it("returns HTTP 404 when the challenge to publish does not exist", async () => {
+    findUser.mockResolvedValue(activeUser("ADMINISTRATOR"));
+    grantPermissions("challenges.publish");
+    findChallengeForUpdate.mockResolvedValue(null);
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/v1/challenges/${CHALLENGE_ID}/revisions/${NEW_REVISION_ID}/publish`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expectError(response, 404, "CHALLENGE_REVISION_NOT_FOUND");
+    expect(findRevisionForUpdate).not.toHaveBeenCalled();
+    expect(updateRevisionRecord).not.toHaveBeenCalled();
+  });
+
+  it("returns HTTP 409 when attempting to publish a revision belonging to an archived challenge", async () => {
+    findUser.mockResolvedValue(activeUser("ADMINISTRATOR"));
+    grantPermissions("challenges.publish");
+
+    findChallengeForUpdate.mockResolvedValue({
+      ...CHALLENGE,
+      archived_at: CREATED_AT,
+    });
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/v1/challenges/${CHALLENGE_ID}/revisions/${NEW_REVISION_ID}/publish`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expectError(response, 409, "CHALLENGE_REVISION_CONFLICT");
+    expect(findRevisionForUpdate).not.toHaveBeenCalled();
+    expect(updateRevisionRecord).not.toHaveBeenCalled();
+  });
+
+  it("returns HTTP 404 when the revision to publish does not exist", async () => {
+    findUser.mockResolvedValue(activeUser("ADMINISTRATOR"));
+    grantPermissions("challenges.publish");
+    findRevisionForUpdate.mockResolvedValueOnce(null);
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/v1/challenges/${CHALLENGE_ID}/revisions/${NEW_REVISION_ID}/publish`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expectError(response, 404, "CHALLENGE_REVISION_NOT_FOUND");
+    expect(updateRevisionRecord).not.toHaveBeenCalled();
+    expect(createAuditRecord).not.toHaveBeenCalled();
+  });
+
+  it("returns HTTP 409 when the approved revision changes before publication completes", async () => {
+    findUser.mockResolvedValue(activeUser("ADMINISTRATOR"));
+    grantPermissions("challenges.publish");
+
+    findRevisionForUpdate
+      .mockReset()
+      .mockResolvedValueOnce(APPROVED_REVISION)
+      .mockResolvedValueOnce(null);
+
+    updateRevisionRecord.mockResolvedValue({
+      count: 0,
+    });
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/v1/challenges/${CHALLENGE_ID}/revisions/${NEW_REVISION_ID}/publish`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expectError(response, 409, "CHALLENGE_REVISION_CONFLICT");
+    expect(findUpdatedRevision).not.toHaveBeenCalled();
+    expect(createAuditRecord).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    {
+      label: "challenge",
+      url: `/api/v1/challenges/not-a-uuid/revisions/${NEW_REVISION_ID}/publish`,
+    },
+    {
+      label: "revision",
+      url: `/api/v1/challenges/${CHALLENGE_ID}/revisions/not-a-uuid/publish`,
+    },
+  ])("rejects a malformed $label UUID when publishing a challenge", async ({ url }) => {
+    findUser.mockResolvedValue(activeUser("ADMINISTRATOR"));
+    grantPermissions("challenges.publish");
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expectError(response, 400, "VALIDATION_ERROR");
+    expect(runTransaction).not.toHaveBeenCalled();
+  });
+
+  it("returns HTTP 500 when challenge publication audit logging fails", async () => {
+    findUser.mockResolvedValue(activeUser("ADMINISTRATOR"));
+    grantPermissions("challenges.publish");
+
+    findRevisionForUpdate
+      .mockReset()
+      .mockResolvedValueOnce(APPROVED_REVISION)
+      .mockResolvedValueOnce(null);
+
+    findUpdatedRevision.mockResolvedValue(NEWLY_PUBLISHED_REVISION);
+    createAuditRecord.mockRejectedValue(new Error("Audit persistence failed."));
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/v1/challenges/${CHALLENGE_ID}/revisions/${NEW_REVISION_ID}/publish`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expectError(response, 500, "INTERNAL_SERVER_ERROR");
+    expect(updateRevisionRecord).toHaveBeenCalledOnce();
     expect(createAuditRecord).toHaveBeenCalledOnce();
   });
 });

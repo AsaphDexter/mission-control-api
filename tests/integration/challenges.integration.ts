@@ -13,6 +13,7 @@ import {
   createChallengeRevision,
   getChallengeById,
   listChallengeReviewQueue,
+  publishChallengeRevision,
   reviewChallengeRevision,
   submitChallengeRevision,
   updateChallengeRevision,
@@ -290,7 +291,23 @@ async function submitIntegrationChallenge(categoryId: string) {
   };
 }
 
-async function publishIntegrationChallenge(categoryId: string) {
+async function approveIntegrationRevision(challengeId: string, revisionId: string) {
+  await submitChallengeRevision(challengeId, revisionId, createContext(), dependencies);
+
+  const result = await reviewChallengeRevision(
+    challengeId,
+    revisionId,
+    {
+      decision: "APPROVE",
+    },
+    createReviewerContext(),
+    dependencies,
+  );
+
+  return result.revision;
+}
+
+async function createApprovedIntegrationChallenge(categoryId: string) {
   const created = await createIntegrationChallenge(categoryId);
 
   const evaluationConfiguration = {
@@ -312,20 +329,34 @@ async function publishIntegrationChallenge(categoryId: string) {
     },
   });
 
-  const publishedRevision = await prisma.challengeRevision.update({
-    where: {
-      id: created.revision.id,
-    },
-    data: {
-      status: "PUBLISHED",
-      published_at: new Date(),
-    },
-  });
+  const approvedRevision = await approveIntegrationRevision(
+    created.challenge.id,
+    created.revision.id,
+  );
 
   return {
     ...created,
-    revision: publishedRevision,
+    revision: approvedRevision,
     evaluationConfiguration,
+  };
+}
+
+async function publishIntegrationChallenge(categoryId: string) {
+  const approved = await createApprovedIntegrationChallenge(categoryId);
+  const requestId = `challenge-publish-integration-${randomUUID()}`;
+
+  const result = await publishChallengeRevision(
+    approved.challenge.id,
+    approved.revision.id,
+    createReviewerContext(requestId),
+    dependencies,
+  );
+
+  return {
+    ...approved,
+    revision: result.revision,
+    supersededRevision: result.supersededRevision,
+    publishRequestId: requestId,
   };
 }
 
@@ -1389,5 +1420,307 @@ describe("PostgreSQL challenge operations", () => {
     });
 
     expect(reviewAuditEvents).toHaveLength(1);
+  });
+
+  it("publishes an approved revision and persists its publication audit event", async () => {
+    const category = await createCategory();
+    const approved = await createApprovedIntegrationChallenge(category.id);
+    const requestId = `challenge-publish-${randomUUID()}`;
+
+    const result = await publishChallengeRevision(
+      approved.challenge.id,
+      approved.revision.id,
+      createReviewerContext(requestId),
+      dependencies,
+    );
+
+    expect(result.revision).toMatchObject({
+      id: approved.revision.id,
+      challenge_id: approved.challenge.id,
+      revision_number: 1,
+      status: "PUBLISHED",
+      published_at: expect.any(Date),
+    });
+
+    expect(result.supersededRevision).toBeNull();
+
+    const persistedRevision = await prisma.challengeRevision.findUnique({
+      where: {
+        id: approved.revision.id,
+      },
+      include: {
+        category: true,
+      },
+    });
+
+    expect(persistedRevision).toMatchObject({
+      id: approved.revision.id,
+      status: "PUBLISHED",
+      published_at: expect.any(Date),
+      category: {
+        id: category.id,
+        name: category.name,
+      },
+    });
+
+    const auditEvent = await prisma.auditLog.findFirst({
+      where: {
+        request_id: requestId,
+        entity_type: "CHALLENGE_REVISION",
+        entity_id: approved.revision.id,
+        action: "CHALLENGE_REVISION_PUBLISHED",
+      },
+    });
+
+    expect(auditEvent).not.toBeNull();
+
+    expect(auditEvent).toMatchObject({
+      actor_user_id: integrationReviewerId,
+      actor_role_snapshot: "ADMINISTRATOR",
+      action: "CHALLENGE_REVISION_PUBLISHED",
+      entity_type: "CHALLENGE_REVISION",
+      entity_id: approved.revision.id,
+      request_id: requestId,
+      before_data: {
+        revisionNumber: 1,
+        status: "APPROVED",
+        previousPublishedRevisionId: null,
+      },
+      after_data: {
+        revisionNumber: 1,
+        status: "PUBLISHED",
+        supersededRevisionId: null,
+      },
+    });
+  });
+
+  it("supersedes the previous publication when publishing a replacement revision", async () => {
+    const category = await createCategory();
+
+    const firstPublication = await publishIntegrationChallenge(category.id);
+    const originalPublishedAt = firstPublication.revision.published_at;
+
+    const secondDraft = await createChallengeRevision(
+      firstPublication.challenge.id,
+      createContext(),
+      dependencies,
+    );
+
+    const secondApproved = await approveIntegrationRevision(
+      firstPublication.challenge.id,
+      secondDraft.id,
+    );
+
+    const requestId = `challenge-replacement-publish-${randomUUID()}`;
+
+    const result = await publishChallengeRevision(
+      firstPublication.challenge.id,
+      secondApproved.id,
+      createReviewerContext(requestId),
+      dependencies,
+    );
+
+    expect(result.revision).toMatchObject({
+      id: secondApproved.id,
+      challenge_id: firstPublication.challenge.id,
+      revision_number: 2,
+      status: "PUBLISHED",
+      published_at: expect.any(Date),
+    });
+
+    expect(result.supersededRevision).toMatchObject({
+      id: firstPublication.revision.id,
+      revision_number: 1,
+      status: "SUPERSEDED",
+      published_at: originalPublishedAt,
+    });
+
+    const previousRevision = await prisma.challengeRevision.findUnique({
+      where: {
+        id: firstPublication.revision.id,
+      },
+    });
+
+    const replacementRevision = await prisma.challengeRevision.findUnique({
+      where: {
+        id: secondApproved.id,
+      },
+    });
+
+    expect(previousRevision).toMatchObject({
+      status: "SUPERSEDED",
+      published_at: originalPublishedAt,
+    });
+
+    expect(replacementRevision).toMatchObject({
+      status: "PUBLISHED",
+      published_at: expect.any(Date),
+    });
+
+    const publishedRevisions = await prisma.challengeRevision.findMany({
+      where: {
+        challenge_id: firstPublication.challenge.id,
+        status: "PUBLISHED",
+      },
+    });
+
+    expect(publishedRevisions).toHaveLength(1);
+    expect(publishedRevisions[0]?.id).toBe(secondApproved.id);
+
+    const auditEvent = await prisma.auditLog.findFirst({
+      where: {
+        request_id: requestId,
+        entity_type: "CHALLENGE_REVISION",
+        entity_id: secondApproved.id,
+        action: "CHALLENGE_REVISION_PUBLISHED",
+      },
+    });
+
+    expect(auditEvent).not.toBeNull();
+
+    expect(auditEvent?.after_data).toMatchObject({
+      revisionNumber: 2,
+      status: "PUBLISHED",
+      supersededRevisionId: firstPublication.revision.id,
+    });
+  });
+
+  it("rolls back both publication status changes when audit persistence fails", async () => {
+    const category = await createCategory();
+
+    const firstPublication = await publishIntegrationChallenge(category.id);
+    const originalPublishedAt = firstPublication.revision.published_at;
+
+    const secondDraft = await createChallengeRevision(
+      firstPublication.challenge.id,
+      createContext(),
+      dependencies,
+    );
+
+    const secondApproved = await approveIntegrationRevision(
+      firstPublication.challenge.id,
+      secondDraft.id,
+    );
+
+    const invalidRequestId = "p".repeat(101);
+
+    await expect(
+      publishChallengeRevision(
+        firstPublication.challenge.id,
+        secondApproved.id,
+        createReviewerContext(invalidRequestId),
+        dependencies,
+      ),
+    ).rejects.toThrow();
+
+    const originalRevision = await prisma.challengeRevision.findUnique({
+      where: {
+        id: firstPublication.revision.id,
+      },
+    });
+
+    const replacementRevision = await prisma.challengeRevision.findUnique({
+      where: {
+        id: secondApproved.id,
+      },
+    });
+
+    expect(originalRevision).toMatchObject({
+      status: "PUBLISHED",
+      published_at: originalPublishedAt,
+    });
+
+    expect(replacementRevision).toMatchObject({
+      status: "APPROVED",
+      published_at: null,
+    });
+
+    const publishedRevisions = await prisma.challengeRevision.findMany({
+      where: {
+        challenge_id: firstPublication.challenge.id,
+        status: "PUBLISHED",
+      },
+    });
+
+    expect(publishedRevisions).toHaveLength(1);
+    expect(publishedRevisions[0]?.id).toBe(firstPublication.revision.id);
+
+    const auditEvent = await prisma.auditLog.findFirst({
+      where: {
+        request_id: invalidRequestId,
+        action: "CHALLENGE_REVISION_PUBLISHED",
+      },
+    });
+
+    expect(auditEvent).toBeNull();
+  });
+
+  it("allows only one concurrent request to publish the same approved revision", async () => {
+    const category = await createCategory();
+    const approved = await createApprovedIntegrationChallenge(category.id);
+
+    const requestIdOne = `challenge-publish-concurrent-one-${randomUUID()}`;
+    const requestIdTwo = `challenge-publish-concurrent-two-${randomUUID()}`;
+
+    const results = await Promise.allSettled([
+      publishChallengeRevision(
+        approved.challenge.id,
+        approved.revision.id,
+        createReviewerContext(requestIdOne),
+        dependencies,
+      ),
+      publishChallengeRevision(
+        approved.challenge.id,
+        approved.revision.id,
+        createReviewerContext(requestIdTwo),
+        dependencies,
+      ),
+    ]);
+
+    const successfulResults = results.filter((result) => result.status === "fulfilled");
+
+    const rejectedResults = results.filter((result) => result.status === "rejected");
+
+    expect(successfulResults).toHaveLength(1);
+    expect(rejectedResults).toHaveLength(1);
+
+    const rejection = rejectedResults[0];
+
+    expect(rejection?.status).toBe("rejected");
+
+    if (rejection?.status === "rejected") {
+      expect(rejection.reason).toBeInstanceOf(ChallengeRevisionConflictError);
+    }
+
+    const persistedRevision = await prisma.challengeRevision.findUnique({
+      where: {
+        id: approved.revision.id,
+      },
+    });
+
+    expect(persistedRevision).toMatchObject({
+      status: "PUBLISHED",
+      published_at: expect.any(Date),
+    });
+
+    const publishedRevisions = await prisma.challengeRevision.findMany({
+      where: {
+        challenge_id: approved.challenge.id,
+        status: "PUBLISHED",
+      },
+    });
+
+    expect(publishedRevisions).toHaveLength(1);
+
+    const publicationAuditEvents = await prisma.auditLog.findMany({
+      where: {
+        request_id: {
+          in: [requestIdOne, requestIdTwo],
+        },
+        action: "CHALLENGE_REVISION_PUBLISHED",
+      },
+    });
+
+    expect(publicationAuditEvents).toHaveLength(1);
   });
 });
