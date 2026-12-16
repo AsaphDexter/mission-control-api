@@ -260,3 +260,48 @@ export const publishChallengeRevisionSchema = {
     },
   },
 } as const;
+export const listPublishedChallengesSchema = {
+  querystring: {
+    type: "object",
+    additionalProperties: false,
+    properties: {
+      limit: {
+        type: "integer",
+        minimum: 1,
+        maximum: 100,
+      },
+      offset: {
+        type: "integer",
+        minimum: 0,
+      },
+      search: {
+        type: "string",
+        minLength: 1,
+        maxLength: 100,
+      },
+      categoryId: {
+        type: "string",
+        pattern: UUID_PATTERN,
+      },
+      difficulty: {
+        type: "string",
+        enum: ["BEGINNER", "INTERMEDIATE", "ADVANCED", "EXPERT"],
+      },
+      challengeType: {
+        type: "string",
+        enum: [
+          "MULTIPLE_CHOICE",
+          "TRUE_FALSE",
+          "SHORT_ANSWER",
+          "API_ASSERTION",
+          "SQL_EXERCISE",
+          "TEST_CASE_DESIGN",
+          "TEST_PLAN",
+          "BUG_REPORT",
+          "AUTOMATION_ASSIGNMENT",
+          "EXPLORATORY_REPORT",
+        ],
+      },
+    },
+  },
+} as const;

@@ -12,6 +12,7 @@ import {
   challengeIdSchema,
   createChallengeSchema,
   listChallengeReviewQueueSchema,
+  listPublishedChallengesSchema,
   publishChallengeRevisionSchema,
   reviewChallengeRevisionSchema,
   submitChallengeRevisionSchema,
@@ -22,12 +23,16 @@ import {
   createChallengeRevision,
   getChallengeById,
   listChallengeReviewQueue,
+  listPublishedChallenges,
   publishChallengeRevision,
   reviewChallengeRevision,
   submitChallengeRevision,
   updateChallengeRevision,
   type ChallengePaginationInput,
+  type ChallengeTypeValue,
   type CreateChallengeInput,
+  type DifficultyLevelValue,
+  type ListPublishedChallengesInput,
   type ReviewChallengeRevisionInput,
   type UpdateChallengeRevisionInput,
 } from "./challenge.service.js";
@@ -44,6 +49,15 @@ interface ChallengeRevisionParams {
 interface ChallengeReviewQueueQuery {
   limit?: number;
   offset?: number;
+}
+
+interface PublishedChallengesQuery {
+  limit?: number;
+  offset?: number;
+  search?: string;
+  categoryId?: string;
+  difficulty?: DifficultyLevelValue;
+  challengeType?: ChallengeTypeValue;
 }
 
 function errorResponse(requestId: string, code: string, message: string) {
@@ -104,6 +118,85 @@ function handleChallengeError(error: unknown, request: FastifyRequest, reply: Fa
 }
 
 export async function challengeRoutes(app: FastifyInstance) {
+  app.get<{ Querystring: PublishedChallengesQuery }>(
+    "/api/v1/challenges",
+    {
+      preHandler: [app.authenticate, app.authorize("challenges.read.published")],
+      schema: listPublishedChallengesSchema,
+      attachValidation: true,
+    },
+    async (request, reply) => {
+      if (request.validationError) {
+        return reply.code(400).send(validationErrorResponse(request.id));
+      }
+
+      const user = request.authenticatedUser;
+
+      if (!user) {
+        return reply
+          .code(401)
+          .send(
+            errorResponse(
+              request.id,
+              "UNAUTHENTICATED",
+              "A valid authenticated session is required.",
+            ),
+          );
+      }
+
+      try {
+        const input: ListPublishedChallengesInput = {
+          limit: request.query.limit ?? 20,
+          offset: request.query.offset ?? 0,
+          ...(request.query.search !== undefined ? { search: request.query.search } : {}),
+          ...(request.query.categoryId !== undefined
+            ? { categoryId: request.query.categoryId }
+            : {}),
+          ...(request.query.difficulty !== undefined
+            ? { difficulty: request.query.difficulty }
+            : {}),
+          ...(request.query.challengeType !== undefined
+            ? { challengeType: request.query.challengeType }
+            : {}),
+        };
+
+        const result = await listPublishedChallenges(input, {
+          prisma: app.prisma,
+        });
+
+        return reply.code(200).send({
+          data: {
+            challenges: result.challenges.map((challenge) => ({
+              id: challenge.challenge_id,
+              revisionId: challenge.id,
+              revisionNumber: challenge.revision_number,
+              category: challenge.category,
+              title: challenge.title,
+              description: challenge.description,
+              challengeType: challenge.challenge_type,
+              difficulty: challenge.difficulty,
+              maximumScore: Number(challenge.maximum_score),
+              passingScore: Number(challenge.passing_score),
+              maximumAttempts: challenge.maximum_attempts,
+              learningObjectives: challenge.learning_objectives,
+              publishedAt: challenge.published_at?.toISOString() ?? null,
+            })),
+          },
+          meta: {
+            requestId: request.id,
+            pagination: {
+              limit: input.limit,
+              offset: input.offset,
+              total: result.total,
+            },
+          },
+        });
+      } catch (error) {
+        return handleChallengeError(error, request, reply);
+      }
+    },
+  );
+
   app.get<{ Querystring: ChallengeReviewQueueQuery }>(
     "/api/v1/challenges/review-queue",
     {

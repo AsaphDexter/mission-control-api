@@ -75,6 +75,15 @@ export interface ChallengePaginationInput {
   offset: number;
 }
 
+export interface ListPublishedChallengesInput {
+  limit: number;
+  offset: number;
+  search?: string;
+  categoryId?: string;
+  difficulty?: DifficultyLevelValue;
+  challengeType?: ChallengeTypeValue;
+}
+
 const MAXIMUM_SCORE_LIMIT = 999999.99;
 const DEFAULT_MAXIMUM_ATTEMPTS = 3;
 const MAXIMUM_INTEGER = 2147483647;
@@ -984,6 +993,111 @@ export async function listChallengeReviewQueue(
 
   return {
     revisions,
+    total,
+  };
+}
+
+export async function listPublishedChallenges(
+  input: ListPublishedChallengesInput,
+  dependencies: ChallengeServiceDependencies,
+) {
+  const search =
+    input.search === undefined
+      ? undefined
+      : normaliseRequiredText(input.search, "Search term", 100);
+
+  const where: Prisma.ChallengeRevisionWhereInput = {
+    status: "PUBLISHED",
+    published_at: {
+      not: null,
+    },
+    challenge: {
+      is: {
+        archived_at: null,
+      },
+    },
+    category: {
+      is: {
+        is_active: true,
+      },
+    },
+    ...(input.categoryId !== undefined
+      ? {
+          category_id: input.categoryId,
+        }
+      : {}),
+    ...(input.difficulty !== undefined
+      ? {
+          difficulty: input.difficulty,
+        }
+      : {}),
+    ...(input.challengeType !== undefined
+      ? {
+          challenge_type: input.challengeType,
+        }
+      : {}),
+    ...(search !== undefined
+      ? {
+          OR: [
+            {
+              title: {
+                contains: search,
+                mode: "insensitive",
+              },
+            },
+            {
+              description: {
+                contains: search,
+                mode: "insensitive",
+              },
+            },
+          ],
+        }
+      : {}),
+  };
+
+  const [total, challenges] = await Promise.all([
+    dependencies.prisma.challengeRevision.count({
+      where,
+    }),
+    dependencies.prisma.challengeRevision.findMany({
+      where,
+      orderBy: [
+        {
+          published_at: "desc",
+        },
+        {
+          id: "asc",
+        },
+      ],
+      skip: input.offset,
+      take: input.limit,
+      select: {
+        id: true,
+        challenge_id: true,
+        revision_number: true,
+        title: true,
+        description: true,
+        challenge_type: true,
+        difficulty: true,
+        maximum_score: true,
+        passing_score: true,
+        maximum_attempts: true,
+        learning_objectives: true,
+        published_at: true,
+        category: {
+          select: {
+            id: true,
+            name: true,
+            slug: true,
+          },
+        },
+      },
+    }),
+  ]);
+
+  return {
+    challenges,
     total,
   };
 }

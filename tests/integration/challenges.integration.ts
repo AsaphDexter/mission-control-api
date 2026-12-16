@@ -13,6 +13,7 @@ import {
   createChallengeRevision,
   getChallengeById,
   listChallengeReviewQueue,
+  listPublishedChallenges,
   publishChallengeRevision,
   reviewChallengeRevision,
   submitChallengeRevision,
@@ -1722,5 +1723,158 @@ describe("PostgreSQL challenge operations", () => {
     });
 
     expect(publicationAuditEvents).toHaveLength(1);
+  });
+
+  it("lists published challenge summaries using catalogue filters without exposing evaluator configuration", async () => {
+    const category = await createCategory();
+    const published = await publishIntegrationChallenge(category.id);
+
+    const result = await listPublishedChallenges(
+      {
+        limit: 20,
+        offset: 0,
+        search: "REST API",
+        categoryId: category.id,
+        difficulty: "INTERMEDIATE",
+        challengeType: "API_ASSERTION",
+      },
+      dependencies,
+    );
+
+    expect(result.total).toBe(1);
+    expect(result.challenges).toHaveLength(1);
+
+    const challenge = result.challenges[0];
+
+    expect(challenge).toMatchObject({
+      id: published.revision.id,
+      challenge_id: published.challenge.id,
+      revision_number: 1,
+      title: INPUT.title,
+      description: INPUT.description,
+      challenge_type: "API_ASSERTION",
+      difficulty: "INTERMEDIATE",
+      maximum_attempts: 3,
+      category: {
+        id: category.id,
+        name: category.name,
+        slug: category.slug,
+      },
+      published_at: expect.any(Date),
+    });
+
+    expect(Number(challenge?.maximum_score)).toBe(100.5);
+    expect(Number(challenge?.passing_score)).toBe(70.25);
+
+    expect(challenge).not.toHaveProperty("instructions");
+    expect(challenge).not.toHaveProperty("evaluation_config");
+  });
+
+  it("searches and paginates published challenges", async () => {
+    const category = await createCategory();
+
+    const first = await publishIntegrationChallenge(category.id);
+    const second = await publishIntegrationChallenge(category.id);
+
+    const result = await listPublishedChallenges(
+      {
+        limit: 1,
+        offset: 1,
+        search: "REST API",
+        categoryId: category.id,
+      },
+      dependencies,
+    );
+
+    expect(result.total).toBe(2);
+    expect(result.challenges).toHaveLength(1);
+
+    expect([first.revision.id, second.revision.id]).toContain(result.challenges[0]?.id);
+  });
+
+  it("excludes draft and pending-review challenges from the published catalogue", async () => {
+    const draftCategory = await createCategory();
+    const pendingCategory = await createCategory();
+
+    await createIntegrationChallenge(draftCategory.id);
+    await submitIntegrationChallenge(pendingCategory.id);
+
+    const draftResult = await listPublishedChallenges(
+      {
+        limit: 20,
+        offset: 0,
+        categoryId: draftCategory.id,
+      },
+      dependencies,
+    );
+
+    const pendingResult = await listPublishedChallenges(
+      {
+        limit: 20,
+        offset: 0,
+        categoryId: pendingCategory.id,
+      },
+      dependencies,
+    );
+
+    expect(draftResult).toEqual({
+      challenges: [],
+      total: 0,
+    });
+
+    expect(pendingResult).toEqual({
+      challenges: [],
+      total: 0,
+    });
+  });
+
+  it("excludes archived challenges and challenges belonging to inactive categories", async () => {
+    const archivedCategory = await createCategory();
+    const inactiveCategory = await createCategory();
+
+    const archived = await publishIntegrationChallenge(archivedCategory.id);
+    await publishIntegrationChallenge(inactiveCategory.id);
+
+    await prisma.challenge.update({
+      where: {
+        id: archived.challenge.id,
+      },
+      data: {
+        archived_at: new Date(),
+      },
+    });
+
+    await prisma.challengeCategory.update({
+      where: {
+        id: inactiveCategory.id,
+      },
+      data: {
+        is_active: false,
+      },
+    });
+
+    const archivedResult = await listPublishedChallenges(
+      {
+        limit: 20,
+        offset: 0,
+        categoryId: archivedCategory.id,
+      },
+      dependencies,
+    );
+
+    const inactiveResult = await listPublishedChallenges(
+      {
+        limit: 20,
+        offset: 0,
+        categoryId: inactiveCategory.id,
+      },
+      dependencies,
+    );
+
+    expect(archivedResult.total).toBe(0);
+    expect(archivedResult.challenges).toHaveLength(0);
+
+    expect(inactiveResult.total).toBe(0);
+    expect(inactiveResult.challenges).toHaveLength(0);
   });
 });

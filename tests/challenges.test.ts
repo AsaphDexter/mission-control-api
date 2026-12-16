@@ -112,6 +112,25 @@ const PUBLISHED_REVISION_WITH_CONFIG = {
   evaluation_config: EVALUATION_CONFIG,
 };
 
+const CATALOGUE_CHALLENGE = {
+  id: PUBLISHED_REVISION_ID,
+  challenge_id: CHALLENGE_ID,
+  revision_number: 2,
+  title: "Test a REST API",
+  description: "Assess your ability to test a REST API.",
+  challenge_type: "API_ASSERTION",
+  difficulty: "INTERMEDIATE",
+  maximum_score: 100,
+  passing_score: 70,
+  maximum_attempts: 3,
+  learning_objectives: [
+    "Identify API validation requirements",
+    "Design positive and negative tests",
+  ],
+  published_at: CREATED_AT,
+  category: CATEGORY,
+};
+
 const REVIEW_EVALUATION_CONFIG = {
   evaluation_method: "AUTOMATIC",
   configuration: {
@@ -1440,6 +1459,168 @@ describe("Challenge HTTP routes", () => {
     expect(updateRevisionRecord).toHaveBeenCalledOnce();
     expect(createAuditRecord).toHaveBeenCalledOnce();
   });
+  it("rejects unauthenticated published challenge catalogue requests", async () => {
+    const response = await app.inject({
+      method: "GET",
+      url: "/api/v1/challenges",
+    });
+
+    expect(response.statusCode).toBe(401);
+    expect(countReviewQueueRevisions).not.toHaveBeenCalled();
+    expect(findReviewQueueRevisions).not.toHaveBeenCalled();
+  });
+
+  it("rejects published challenge catalogue requests without read permission", async () => {
+    findUser.mockResolvedValue(activeUser("LEARNER"));
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/api/v1/challenges",
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expectError(response, 403, "FORBIDDEN");
+    expect(countReviewQueueRevisions).not.toHaveBeenCalled();
+    expect(findReviewQueueRevisions).not.toHaveBeenCalled();
+  });
+
+  it("returns the filtered and paginated published challenge catalogue", async () => {
+    findUser.mockResolvedValue(activeUser("LEARNER"));
+    grantPermissions("challenges.read.published");
+
+    countReviewQueueRevisions.mockResolvedValue(1);
+    findReviewQueueRevisions.mockResolvedValue([CATALOGUE_CHALLENGE]);
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "GET",
+      url: `/api/v1/challenges?limit=10&offset=5&search=REST&categoryId=${CATEGORY_ID}&difficulty=INTERMEDIATE&challengeType=API_ASSERTION`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+
+    expect(response.json()).toMatchObject({
+      data: {
+        challenges: [
+          {
+            id: CHALLENGE_ID,
+            revisionId: PUBLISHED_REVISION_ID,
+            revisionNumber: 2,
+            category: CATEGORY,
+            title: "Test a REST API",
+            description: "Assess your ability to test a REST API.",
+            challengeType: "API_ASSERTION",
+            difficulty: "INTERMEDIATE",
+            maximumScore: 100,
+            passingScore: 70,
+            maximumAttempts: 3,
+            learningObjectives: CATALOGUE_CHALLENGE.learning_objectives,
+            publishedAt: CREATED_AT.toISOString(),
+          },
+        ],
+      },
+      meta: {
+        requestId: expect.any(String),
+        pagination: {
+          limit: 10,
+          offset: 5,
+          total: 1,
+        },
+      },
+    });
+
+    const returnedChallenge = response.json().data.challenges[0];
+
+    expect(returnedChallenge).not.toHaveProperty("instructions");
+    expect(returnedChallenge).not.toHaveProperty("evaluationConfig");
+
+    expect(countReviewQueueRevisions).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          status: "PUBLISHED",
+          category_id: CATEGORY_ID,
+          difficulty: "INTERMEDIATE",
+          challenge_type: "API_ASSERTION",
+        }),
+      }),
+    );
+
+    expect(findReviewQueueRevisions).toHaveBeenCalledWith(
+      expect.objectContaining({
+        skip: 5,
+        take: 10,
+      }),
+    );
+  });
+
+  it("returns an empty published challenge catalogue when no challenges match", async () => {
+    findUser.mockResolvedValue(activeUser("LEARNER"));
+    grantPermissions("challenges.read.published");
+
+    countReviewQueueRevisions.mockResolvedValue(0);
+    findReviewQueueRevisions.mockResolvedValue([]);
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/api/v1/challenges",
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+
+    expect(response.json()).toMatchObject({
+      data: {
+        challenges: [],
+      },
+      meta: {
+        pagination: {
+          limit: 20,
+          offset: 0,
+          total: 0,
+        },
+      },
+    });
+  });
+
+  it.each([
+    "limit=0",
+    "limit=101",
+    "offset=-1",
+    "categoryId=not-a-uuid",
+    "difficulty=IMPOSSIBLE",
+    "challengeType=UNKNOWN",
+    "search=",
+  ])("rejects invalid published challenge catalogue query: %s", async (query) => {
+    findUser.mockResolvedValue(activeUser("LEARNER"));
+    grantPermissions("challenges.read.published");
+
+    const token = await makeAccessToken();
+
+    const response = await app.inject({
+      method: "GET",
+      url: `/api/v1/challenges?${query}`,
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    expectError(response, 400, "VALIDATION_ERROR");
+    expect(countReviewQueueRevisions).not.toHaveBeenCalled();
+    expect(findReviewQueueRevisions).not.toHaveBeenCalled();
+  });
+
   it("rejects unauthenticated challenge review queue requests", async () => {
     const response = await app.inject({
       method: "GET",
